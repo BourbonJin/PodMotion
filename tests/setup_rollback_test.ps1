@@ -1,4 +1,7 @@
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+}
 
 # Load only the functions under test. Service, device and journal calls below are mocks.
 $setup = Join-Path (Split-Path -Parent $PSScriptRoot) 'Setup-PodMotionRadio.ps1'
