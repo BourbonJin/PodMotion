@@ -1,0 +1,109 @@
+<img src="docs/assets/logo.svg" alt="PodMotion Logo" width="76" align="left" />
+
+# PodMotion · AirPods 实时空间姿态传感器与遥测中枢
+
+<br clear="left" />
+
+[![Build and Test](https://github.com/BourbonJin/PodMotion/actions/workflows/ci.yml/badge.svg)](https://github.com/BourbonJin/PodMotion/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/BourbonJin/PodMotion?label=release)](https://github.com/BourbonJin/PodMotion/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0B0B0D)](https://github.com/BourbonJin/PodMotion/releases/latest)
+[![Kernel Security](https://img.shields.io/badge/Secure%20Boot-ON%20%7C%20Signed%20Drivers%20Only-10B981)](#安全模型与恢复保障)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[English](README.md) | **简体中文** · [常见问题 FAQ](docs/FAQ.zh-CN.md) · [硬件兼容说明](docs/ADAPTERS.zh-CN.md) · [系统架构](docs/ARCHITECTURE.zh-CN.md) · [下载发行版](https://github.com/BourbonJin/PodMotion/releases)
+
+---
+
+让一副 AirPods 直接连接 Windows 11 x64，**同时保持系统立体声音频输出与 ~50 Hz 实时三维头部姿态解算**（重力对齐欧拉角 Yaw / Pitch / Roll、校准后相对四元数、原始传感器四元数及电量遥测），通过本地可配置 UDP 接口赋能泛 PC 模拟游戏视角头瞄、3D 空间音频混音、VTuber 动捕、无障碍交互与创意硬件开发。
+
+- **零外部中转设备**：日常运行仅需这一台 Windows 电脑，无需 iPhone / Mac 局域网转发。
+- **在 Secure Boot 开启、Windows 测试模式关闭时运行**：全程零未签名内核驱动。物理蓝牙接口绑定微软内置签名的 `WinUSB`（`winusb.inf`），虚拟蓝牙挂载使用经 SHA-256 与 Authenticode 校验的微软 WHLK 认证签名开源 [`usbip-win2`](https://github.com/vadimgrn/usbip-win2)。
+- **两种 UDP 格式与可选 OpenTrack 桥接**：PodMotion 按所选模式发送 48 字节二进制、UTF-8 JSON 或双路并发报文。游戏头瞄可使用独立启动的 OpenTrack 接收二进制姿态，非游戏场景无需安装 OpenTrack。
+- **中英双语安装向导**：`PodMotion-Setup-x64.exe` 自动使用唯一检测到的 USB 蓝牙控制器，检测到多块才显示选卡页。另提供便携版 `PodMotion-win64.zip`。
+
+---
+
+## 典型应用场景
+
+1. **模拟飞行 / 驾驶 / 泛 PC 游戏头瞄（700+ 款支持 TrackIR / FreeTrack 的游戏）**：微软模拟飞行（MSFS 2020/2024）、欧洲卡车模拟 2（ETS2）、DCS World、星际公民、精英危险、战争雷霆、武装突袭、神力科莎等。
+2. **空间音频与双耳混音监听（Spatial Audio / DAW）**：为 Reaper、Cubase、Nuendo、Waves Nx、DearVR 等空间音频工作流提供低延迟头部旋转遥测。
+3. **虚拟形象动捕与创意开发**：供 Python、Node.js、Rust、C#、Unity、Unreal、TouchDesigner、VTube Studio 插件或颈椎姿态工具直接订阅实时 UDP JSON 传感器包。
+
+---
+
+## 硬件兼容性分级（`v0.3.0`）
+
+| 硬件模块 | 支持等级 | 型号范围 | 说明 |
+| --- | --- | --- | --- |
+| **USB 蓝牙控制器** | **已真机验证** | MediaTek 复合接口（`USB\VID_0489&PID_E111&MI_00`） | 已在 Windows 11 24H2–26H2 完成全流程闭环验证（~50.2 Hz 姿态 + A2DP 立体声、`0xFC38` 休眠断连拦截、保留绑定热更新、一键恢复原厂驱动）。 |
+| **USB 蓝牙控制器** | **实验性支持** | Intel（`8087:*`，含 AX200/AX201/AX210/BE200 板载 USB 蓝牙）、Realtek（`0BDA:*`）、MediaTek（`0E8D:*`）及其他标准 `Class E0 / SubClass 01 / Prot 01` 接口 | 可直接在 `PodMotion-Setup-x64.exe` 下拉框选定并走 `standard_hci` 策略；首次切换前建议备好有线键鼠。 |
+| **AirPods / 耳机** | **已真机验证** | AirPods Pro 3（Apple PID `0x2027`） | 默认命中 `SensorDataWX` 服务 `16`（50 Hz），支持三轴四元数姿态与左右耳/充电盒电量通知。 |
+| **AirPods / 耳机** | **实验性支持** | AirPods Pro 1/2、AirPods 3/4、AirPods Max、Beats Fit Pro | 内置 `16 -> 14 -> 6` 服务号自动回退探测并按设备记忆。 |
+
+欢迎测试其他蓝牙网卡或 AirPods 型号后通过 [硬件兼容性反馈模板](https://github.com/BourbonJin/PodMotion/issues/new?template=adapter-report.yml) 提交脱敏报告，详情见 [蓝牙适配器说明](docs/ADAPTERS.zh-CN.md)。
+
+---
+
+## 快速安装与使用
+
+### 1. 运行图形安装向导（推荐）
+
+1. 从 [Releases](https://github.com/BourbonJin/PodMotion/releases/latest) 下载并运行 `PodMotion-Setup-x64.exe`（可按需对照 `PodMotion-SHA256SUMS.txt` 校验哈希）。有多块 USB 蓝牙控制器时，选择要使用的一块；未检测到控制器时，检查 Windows 蓝牙后点击「重新检测」。
+2. 启动 `PodMotion.exe`（支持 **中英双语一键实时切换** 与 **深色石墨 / 浅色纸感 / 跟随系统** 三态主题；最小化 `—` 自动缩入系统托盘，点击右上角 `×` 默认直接停止采样并退出）。
+3. 戴上已在 Windows 蓝牙中配对连接的 AirPods，首次点击 **「开始采样」** 即可在主界面观察姿态并发送 UDP。成功采样后，下次启动会等待同一副耳机连接并自动开始，可在监视页取消等待。
+4. **回中与校准**：
+   - 支持界面按钮回中、在「偏好」页自定义**键盘快捷键**（默认 `Ctrl+Shift+F11`）或**游戏手柄/摇杆/方向盘按键（支持点按回中与长按保持零位）**，可选温和立体声提示音；
+   - 点击 **「俯仰校准」** 按 **4 点顺序引导（`平视 → 抬头 → 低头 → 回正`，约 8 秒，同屏实时预览姿态）** 完成一次佩戴俯仰轴标定，消除抬头/低头与水平转头时的串轴。
+5. **（可选）用 OpenTrack 做游戏头瞄**：在 PodMotion 的「输出」页选择「二进制」或「双路」，再点击 **「写入配置」**。打开或重开 [OpenTrack](https://github.com/opentrack/opentrack/releases/latest)，选择 `PodMotion Head Tracking` 并点击「开始」。配置包含 UDP 输入、当前二进制端口和 FreeTrack 游戏输出。OpenTrack 2026.1.0 使用 UDP 时，先点「停止」再关闭可避开其退出断言（见 [opentrack#2130](https://github.com/opentrack/opentrack/issues/2130)）。
+
+> **音频提示**：当前蓝牙 USB 中继优先保障立体声音频播放与低延迟 AAP 姿态流，未转发 HFP 通话所需的等时语音输入端点（同时避免 Windows 将 AirPods 切入单声道低音质免提通话模式）；需要麦克风通话时请在系统设置中选择独立麦克风。
+
+---
+
+## 通用 UDP 遥测协议规范与 10 秒开发接入
+
+切换到主界面顶栏 **「输出」** 页即可自由切换输出协议并直接在行内修改本地端口（实时生效，无需重连蓝牙）：
+
+### 模式 A · 通用 JSON 传感器流（默认 `127.0.0.1:4243`）
+
+每帧发送一行 UTF-8 JSON 数据报（约 220 字节）：
+
+```json
+{"app":"PodMotion","seq":1042,"t_ms":20840,"service":16,"euler_deg":{"yaw":12.45,"pitch":0.00,"roll":0.00},"quat_rel":[0.00000,0.00000,-0.10843,0.99410],"quat_raw":[0.14210,0.05120,-0.69100,0.70680],"battery":{"left":85,"right":85,"case":null}}
+```
+
+`euler_deg` 和 `quat_rel` 表示同一校准姿态，包含俯仰串轴校正、偏航漂移补偿、重力对齐回中和配置的侧倾反转。四元数按 `[x, y, z, w]` 排列。`quat_rel` 使用回中后的前、左、上坐标轴，旋转组合为 `Rz(-yaw) · Ry(-pitch) · Rx(roll)`。`quat_raw` 提供解码后的传感器姿态。`t_ms` 是从本次采样会话开始计算的毫秒数。
+
+**Python 标准库零依赖接入示例**（也可在客户端点击「复制 Python 示例」一键获取）：
+
+```python
+import json, socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("127.0.0.1", 4243))
+
+while True:
+    frame = json.loads(sock.recv(2048).decode("utf-8"))
+    e = frame["euler_deg"]
+    print(f"seq={frame['seq']} yaw={e['yaw']:+.1f} pitch={e['pitch']:+.1f} roll={e['roll']:+.1f}")
+```
+
+### 模式 B · OpenTrack 二进制协议（默认 `127.0.0.1:4242`）
+
+每帧发送 48 字节小端 IEEE-754 `double[6]`：`[0.0, 0.0, 0.0, yaw_deg, pitch_deg, roll_deg]`。
+
+---
+
+## 安全模型与恢复保障
+
+- **本机环回隔离与权限校验**：后台 USB/IP 仅接受本机 Windows `System` 内核进程（`PID 4`）连接并在导入后立即关闭监听端口；命名管道 `\\.\pipe\PodMotion.Radio.Aap` 拒绝远端访问、强制校验服务端属主为 `SYSTEM`/`Administrators` 并执行 `aap::allowed_request` 上行报文白名单过滤；UDP 遥测仅发往 `127.0.0.1`。
+- **一键恢复原厂蓝牙驱动**：后台服务内置启动稳态看门狗自动回滚；日常也可随时打开开始菜单或桌面的 **PodMotion - Restore OEM Bluetooth**（`PodMotionRestore.exe`）一键恢复系统原厂蓝牙驱动。
+- **完整卸载**：在 Windows「已安装的应用」中卸载 `PodMotion`，向导会自动还原原厂蓝牙驱动及隔离前的系统状态。
+
+---
+
+## 开源许可与文档导航
+
+- 本项目基于 [MIT License](LICENSE) 开源免费发布 · [常见问题 FAQ](docs/FAQ.zh-CN.md) · [English FAQ](docs/FAQ.md) · [系统架构](docs/ARCHITECTURE.zh-CN.md) · [开发与编译指南](docs/DEVELOPMENT.zh-CN.md) · [真机验收清单](docs/HARDWARE-ACCEPTANCE.zh-CN.md) · [蓝牙适配器说明](docs/ADAPTERS.zh-CN.md) · [改动记录](CHANGELOG.zh-CN.md) · [安全说明](SECURITY.zh-CN.md) · [贡献指南](CONTRIBUTING.zh-CN.md) · [第三方许可证声明](THIRD-PARTY-NOTICES.txt)
+
+> 商标声明：Apple、AirPods、AirPods Pro 与 AirPods Max 是 Apple Inc. 的注册商标。本项目为独立开源传感器工具，与 Apple Inc. 无任何关联、赞助或背书关系。

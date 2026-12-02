@@ -1,0 +1,236 @@
+#include "../src/aap_requests.hpp"
+#include "../src/battery.hpp"
+#include "../src/head_pose.hpp"
+#include "../src/radio_hci.hpp"
+#include "../src/udp_telemetry.hpp"
+
+#include <bit>
+#include <charconv>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+class Rng {
+public:
+    explicit Rng(std::uint64_t seed) : state_(seed) {}
+
+    std::uint64_t next() {
+        std::uint64_t z = (state_ += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    std::size_t index(std::size_t bound) { return bound ? static_cast<std::size_t>(next() % bound) : 0; }
+    std::uint8_t byte() { return static_cast<std::uint8_t>(next() & 0xff); }
+
+private:
+    std::uint64_t state_;
+};
+
+void check(bool holds, const char* message) {
+    if (!holds) {
+        std::cerr << "FAIL: " << message << '\n';
+        std::exit(1);
+    }
+}
+
+std::vector<std::uint8_t> mutate(const std::vector<std::uint8_t>& seed, Rng& rng) {
+    auto out = seed;
+    const std::size_t ops = 1 + rng.index(5);
+    for (std::size_t i = 0; i < ops; ++i) {
+        switch (rng.index(6)) {
+            case 0:  // Flip bit
+                if (!out.empty()) out[rng.index(out.size())] ^= static_cast<std::uint8_t>(1u << rng.index(8));
+                break;
+            case 1:  // Replace byte with boundary value
+                if (!out.empty()) {
+                    constexpr std::uint8_t interesting[] = {0, 1, 2, 4, 7, 8, 14, 16, 27, 48, 58, 0x7f, 0x80, 0xfe, 0xff};
+                    out[rng.index(out.size())] = interesting[rng.index(std::size(interesting))];
+                }
+                break;
+            case 2:  // Truncate
+                if (!out.empty()) out.resize(rng.index(out.size()));
+                break;
+            case 3:  // Extend with random bytes
+                if (out.size() < 256) {
+                    const std::size_t add = 1 + rng.index(24);
+                    for (std::size_t k = 0; k < add; ++k) out.push_back(rng.byte());
+                }
+                break;
+            case 4:  // Insert byte in middle
+                if (out.size() < 256) out.insert(out.begin() + static_cast<std::ptrdiff_t>(rng.index(out.size() + 1)), rng.byte());
+                break;
+            case 5:  // Overwrite 2-byte length-like field
+                if (out.size() >= 4) {
+                    const std::size_t pos = rng.index(out.size() - 1);
+                    const std::uint16_t len = static_cast<std::uint16_t>(rng.next() & 0xffff);
+                    out[pos] = static_cast<std::uint8_t>(len);
+                    out[pos + 1] = static_cast<std::uint8_t>(len >> 8);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::vector<std::vector<std::uint8_t>> build_corpus() {
+    std::vector<std::uint8_t> pose(std::begin(motion::sensor_header), std::end(motion::sensor_header));
+    pose.insert(pose.end(), {64, 0, 0x3a, 62, 8, 16, 0x1a, 58});
+    pose.resize(76, 0);
+    pose[18] = 1;
+    pose[27] = 3;
+
+    const std::vector<std::uint8_t> battery{4, 0, 4, 0, 4, 0, 3, 2, 1, 79, 2, 1, 4, 1, 83, 2, 1, 8, 1, 0, 4, 1};
+    const std::vector<std::uint8_t> composite_cfg{
+        9, 2, 52, 0, 2, 1, 0, 0x80, 50, 9, 4, 0, 0, 3, 0xe0, 1, 1, 0,
+        7, 5, 0x81, 3, 16, 0, 1, 7, 5, 0x82, 2, 0, 2, 0, 7, 5, 0x02, 2, 0, 2, 0,
+        9, 4, 1, 0, 0, 0xff, 0, 0, 0, 4, 0x24, 0, 0,
+    };
+    std::vector<std::uint8_t> urb(usbip::urb_header_size, 0);
+    urb[3] = 1;
+    urb[15] = 1;
+    urb[27] = 64;
+    urb[32] = 0xff;
+    urb[33] = 0xff;
+    urb[34] = 0xff;
+    urb[35] = 0xff;
+
+    return {
+        pose,
+        battery,
+        motion::service_request(16, 20'000, 1),
+        std::vector<std::uint8_t>(aap::hello.begin(), aap::hello.end()),
+        composite_cfg,
+        urb,
+        {0x0e, 11, 1, 5, 0x10, 0, 0xfd, 3, 0, 8, 0, 0, 0},
+        {3, 11, 0, 0x27, 0, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 1, 1},
+        {0x27, 0x20, 12, 0, 8, 0, 1, 0, 2, 1, 4, 0, 1, 0x10, 0x44, 0},
+    };
+}
+
+std::size_t configured_iterations(int argc, char** argv) {
+    std::string_view raw;
+    if (argc > 1) raw = argv[1];
+    else if (const char* env = std::getenv("FUZZ_ITERATIONS")) raw = env;
+    if (raw.empty()) return 200'000;
+    std::size_t count = 0;
+    const auto [end, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), count);
+    return (ec == std::errc{} && end == raw.data() + raw.size() && count > 0) ? count : 200'000;
+}
+
+void check_telemetry(Rng& rng) {
+    const auto random_double = [&] { return std::bit_cast<double>(rng.next()); };
+    const auto mode = static_cast<std::uint32_t>(rng.index(5));
+    const auto opentrack_port = static_cast<std::uint32_t>(rng.index(70'000));
+    const auto json_port = rng.index(3) == 0 ? opentrack_port : static_cast<std::uint32_t>(rng.index(70'000));
+    const auto config = telemetry::udp_config_from_profile(mode, opentrack_port, json_port);
+    check(telemetry::valid_udp_config(config), "mutated UDP profile values produce a valid configuration");
+    check(telemetry::unpack_udp_config(telemetry::pack_udp_config(config)) == config,
+          "UDP configuration round-trips through the packed representation");
+
+    const auto service = rng.byte();
+    const telemetry::FramePacket frame{
+        rng.next(), rng.next(), service,
+        {0, 0, 0, random_double(), random_double(), random_double()},
+        {service, random_double(), random_double(), random_double(), random_double()},
+        {service, random_double(), random_double(), random_double(), random_double()},
+        {},
+    };
+    std::array<char, 512> output{};
+    const auto size = telemetry::format_json_packet(frame, output);
+    check(size > 0 && size <= output.size(), "mutated values fit in the telemetry buffer");
+    const std::string_view json(output.data(), size);
+    check(json.starts_with("{\"app\":\"PodMotion\",") && json.ends_with("}\n") &&
+          json.find("nan") == std::string_view::npos && json.find("inf") == std::string_view::npos,
+          "telemetry encoding retains a finite newline-delimited JSON object");
+    const auto capacity = rng.index(output.size() + 1);
+    output.fill('\x7f');
+    const auto limited = telemetry::format_json_packet(frame, std::span(output).first(capacity));
+    check(limited == (capacity < size ? 0 : size), "telemetry reports insufficient buffer space");
+    check(std::all_of(output.begin() + static_cast<std::ptrdiff_t>(capacity), output.end(),
+                      [](char value) { return value == '\x7f'; }),
+          "telemetry writes are limited to the supplied span");
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::size_t iterations = configured_iterations(argc, argv);
+    const auto corpus = build_corpus();
+    const std::array<std::uint8_t, 18> valid_dev_desc{18, 1, 0, 2, 0xe0, 1, 1, 64, 0x89, 0x04, 0x11, 0xe1, 0, 1, 0, 0, 0, 1};
+    Rng rng(0x20261129a170dc5ULL);
+    Rng telemetry_rng(0x20261130d6f0c3ULL);
+
+    radio::HciMux mux;
+    airpods::BatteryLevels battery{};
+
+    for (std::size_t i = 0; i < iterations; ++i) {
+        const auto data = (i % 8 == 0) ? std::vector<std::uint8_t>{} : mutate(corpus[rng.index(corpus.size())], rng);
+        const std::span<const std::uint8_t> bytes(data);
+
+        for (const auto& q : motion::decode(bytes)) {
+            const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            check(std::isfinite(norm) && std::abs(norm - 1.0) < 1e-6, "decoded quaternion is normalized");
+        }
+
+        (void)airpods::update_battery(bytes, battery);
+        check(!battery.left || *battery.left <= 100, "left battery stays in bounds");
+        check(!battery.right || *battery.right <= 100, "right battery stays in bounds");
+        check(!battery.charging_case || *battery.charging_case <= 100, "case battery stays in bounds");
+
+        bool starts = false;
+        if (aap::allowed_request(bytes, &starts)) {
+            const auto sz = bytes.size();
+            check(sz == 10 || sz == 14 || sz == 16 || sz == 27, "allowlisted AAP request has expected fixed size");
+        }
+
+        (void)usbip::operation(bytes);
+        if (bytes.size() >= usbip::urb_header_size) {
+            if (const auto urb = usbip::parse_urb(bytes.first(usbip::urb_header_size))) {
+                if (urb->command == usbip::command_submit) {
+                    check(urb->length <= usbip::max_transfer && urb->endpoint <= 15, "parsed URB obeys bounds");
+                }
+            }
+        }
+        (void)usbip::from_descriptors(valid_dev_desc, bytes, 2);
+        (void)usbip::classic_hci_configuration(bytes, 0x81, 0x82, 0x02);
+        (void)usbip::mediatek_configuration(bytes);
+        (void)usbip::mediatek_control(bytes);
+
+        if (i % 256 == 0) {
+            mux = radio::HciMux{};
+            mux.controller_event(std::array<std::uint8_t, 13>{0x0e, 11, 1, 5, 0x10, 0, 0xfd, 3, 0, 8, 0, 0, 0});
+            mux.controller_event(std::array<std::uint8_t, 13>{3, 11, 0, 0x27, 0, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 1, 1});
+            (void)mux.open(0xaabbccddeeffULL);
+        }
+        switch (i % 4) {
+            case 0: (void)mux.controller_event(bytes); break;
+            case 1: (void)mux.controller_acl(bytes); break;
+            case 2: mux.windows_acl(bytes); break;
+            case 3: mux.windows_command(bytes); break;
+        }
+        (void)mux.next_to_controller();
+        (void)mux.receive();
+
+        if (i % 32 == 0) {
+            check_telemetry(telemetry_rng);
+            std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            std::istringstream stream(text);
+            try {
+                const auto axes = head_pose::parse_axes(stream);
+                const auto pose = head_pose::opentrack(head_pose::recenter(axes, {16, 0, 0, 0, 1}), {16, 0, 0, 0, 1});
+                check(std::isfinite(pose[3]) && std::isfinite(pose[4]) && std::isfinite(pose[5]),
+                      "parsed calibration axes produce finite Euler angles");
+            } catch (const std::exception&) {
+                // Malformed text inputs are expected to throw cleanly.
+            }
+        }
+    }
+
+    std::cout << "Deterministic mutation fuzz checks passed (" << iterations << " iterations).\n";
+}

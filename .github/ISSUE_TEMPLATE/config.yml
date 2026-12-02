@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Frequently Asked Questions (English FAQ)
+    url: https://github.com/BourbonJin/PodMotion/blob/main/docs/FAQ.md
+    about: Answers on Secure Boot, WinUSB, microphone behavior, OpenTrack #2130, calibration, and OEM Bluetooth recovery.
+  - name: 常见问题解答（中文 FAQ）
+    url: https://github.com/BourbonJin/PodMotion/blob/main/docs/FAQ.zh-CN.md
+    about: 关于驱动签名、立体声与麦克风、OpenTrack 配置、快速俯仰校准及一键恢复原厂蓝牙的详细说明。
+  - name: GitHub Discussions (Q&A & Showcases)
+    url: https://github.com/BourbonJin/PodMotion/discussions
+    about: Ask usage questions, share UDP telemetry integrations, or discuss game profiles.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/BourbonJin/PodMotion/security/advisories/new
+    about: Privately report security vulnerabilities instead of opening a public issue.

@@ -1,0 +1,5 @@
+#define FILE_DESCRIPTION "PodMotion Bluetooth Sensor Backend"
+#define ORIGINAL_FILENAME "PodMotionRadioService.exe"
+#include "version.rcinc"
+
+101 ICON "app.ico"

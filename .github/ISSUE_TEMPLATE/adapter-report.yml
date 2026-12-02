@@ -1,0 +1,56 @@
+name: Bluetooth Adapter & AirPods Compatibility Report
+description: Report test results for a USB Bluetooth adapter or AirPods model/firmware
+title: "[Hardware]: "
+labels: ["hardware-compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        *English preferred; Simplified Chinese reports are also welcome (默认英文，亦支持中文提交).*
+        **Privacy reminder:** Please remove your AirPods Bluetooth MAC address (replace with `AABBCCDDEEFF`) and personal device name before submitting logs.
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows 11 Version & Build
+      placeholder: "e.g. Windows 11 24H2 / 26H2 (OS Build 26100.xxxx)"
+    validations:
+      required: true
+  - type: input
+    id: adapter-id
+    attributes:
+      label: Bluetooth USB VID:PID & Interface
+      description: Shown in the PodMotion-Setup-x64.exe dropdown, PodMotionRadioSetup.exe list-adapters, or Device Manager -> Details -> Hardware Ids
+      placeholder: "e.g. USB\\VID_0489&PID_E111&MI_00 or USB\\VID_8087&PID_0032"
+    validations:
+      required: true
+  - type: input
+    id: adapter-driver
+    attributes:
+      label: OEM Bluetooth Driver Provider & Version
+      placeholder: "e.g. MediaTek 25.20.3.54 / Intel 23.80.0.3"
+    validations:
+      required: true
+  - type: input
+    id: airpods-model
+    attributes:
+      label: AirPods Model & Firmware Version
+      placeholder: "e.g. AirPods Pro 3 (PID 0x2027), Firmware 7B21"
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Test Outcome
+      options:
+        - Pose + Stereo Audio working cleanly
+        - Pose working, audio glitch or disconnect
+        - Adapter enumerated, no pose frames decoded
+        - Virtual adapter failed to enumerate (rolled back)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Probe / Service Diagnostic Summary (Redacted)
+      description: Paste relevant lines from PodMotionProbe.exe, the client's Copy Redacted Diagnostics button, or radio-service.log without MAC addresses.
+      render: text

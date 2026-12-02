@@ -1,0 +1,6 @@
+#define FILE_DESCRIPTION "PodMotion OEM Bluetooth Recovery"
+#define ORIGINAL_FILENAME "PodMotionRestore.exe"
+#include "version.rcinc"
+
+1 24 "restore.manifest"
+101 ICON "app.ico"

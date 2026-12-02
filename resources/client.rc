@@ -1,0 +1,6 @@
+#define FILE_DESCRIPTION "PodMotion Spatial Motion & Telemetry Hub"
+#define ORIGINAL_FILENAME "PodMotion.exe"
+#include "version.rcinc"
+
+1 24 "app.manifest"
+101 ICON "app.ico"

@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a bug in tracking, calibration, OpenTrack output, or recovery
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        *English preferred; Simplified Chinese reports are also welcome (默认英文，亦支持中文提交).*
+        Please redact any personal Bluetooth MAC addresses or private device names from logs.
+  - type: input
+    id: version
+    attributes:
+      label: PodMotion Version / Commit
+      placeholder: "e.g. v0.3.0 or commit hash"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows Version, Bluetooth Adapter VID:PID, and AirPods Model
+      placeholder: "e.g. Win11 x64, MediaTek 0489:E111, AirPods Pro 3"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce & Observed Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Client Status / Service Log Excerpt
+      render: text

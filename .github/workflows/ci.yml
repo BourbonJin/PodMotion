@@ -1,0 +1,100 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-tests:
+    name: Native tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install LLVM, LLD and MinGW-w64 on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm lld mingw-w64
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo 'EXPERIMENTAL_LIBRARY=-fexperimental-library' >> "$GITHUB_ENV"
+          echo 'FUZZ_LINKER=-fuse-ld=lld' >> "$GITHUB_ENV"
+      - name: AddressSanitizer and UndefinedBehaviorSanitizer
+        run: make -j2 CXX=clang++ CXXFLAGS="${EXPERIMENTAL_LIBRARY:-}" sanitize
+      - name: Deterministic mutation fuzz checks
+        run: make CXX=clang++ CXXFLAGS="${EXPERIMENTAL_LIBRARY:-}" fuzz
+      - name: libFuzzer protocol smoke test
+        run: make CXX=clang++ CXXFLAGS="${EXPERIMENTAL_LIBRARY:-} ${FUZZ_LINKER:-}" fuzz-protocol
+      - name: ThreadSanitizer
+        if: runner.os == 'macOS'
+        run: make CXX=clang++ CXXFLAGS="${EXPERIMENTAL_LIBRARY:-}" tsan
+      - name: Cross-compile Windows x64 targets on macOS
+        if: runner.os == 'macOS'
+        run: make -B all radio radio-fixture radio-setup radio-manager
+
+  windows-packages:
+    name: Windows x64 packages
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned LLVM-MinGW and packaging tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '20261117'
+          $name = "llvm-mingw-$version-ucrt-x86_64"
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$name.zip" -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne '4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412') {
+            throw 'The LLVM-MinGW archive digest does not match the pinned Windows toolchain.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          "LLVM_MINGW=$env:RUNNER_TEMP/$name" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (!(Get-Command mingw32-make.exe, make.exe -ErrorAction SilentlyContinue)) {
+            choco install make --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and !(Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Windows unit tests and isolated Bluetooth relay integration
+        shell: pwsh
+        run: |
+          $make = Get-Command mingw32-make.exe -ErrorAction SilentlyContinue
+          if (!$make) { $make = Get-Command make.exe }
+          $toolchain = $env:LLVM_MINGW
+          $compiler = "$toolchain/bin/x86_64-w64-mingw32-clang++.exe"
+          $env:Path = "$toolchain/bin;$toolchain/x86_64-w64-mingw32/bin;$env:Path"
+          & $make.Source -j2 "CXX=$compiler" "WIN_CXX=$compiler" windows-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build ZIP and graphical installer
+        shell: pwsh
+        run: |
+          $make = Get-Command mingw32-make.exe -ErrorAction SilentlyContinue
+          if (!$make) { $make = Get-Command make.exe }
+          & $make.Source "LLVM_MINGW=$env:LLVM_MINGW" installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PodMotion-windows-x64
+          if-no-files-found: error
+          path: |
+            build/PodMotion-win64.zip
+            build/PodMotion-Setup-x64.exe
+            build/PodMotion-SHA256SUMS.txt

@@ -1,0 +1,203 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sanitizer-gate:
+    name: Protocol sanitizer & fuzz gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: AddressSanitizer and UndefinedBehaviorSanitizer
+        run: make -j2 CXX=clang++ sanitize
+      - name: Deterministic mutation fuzz checks
+        run: make CXX=clang++ fuzz
+      - name: libFuzzer protocol smoke test
+        run: make CXX=clang++ fuzz-protocol
+
+  windows-release:
+    name: Build, attest, and publish Windows x64 release
+    needs: sanitizer-gate
+    runs-on: windows-2025
+    timeout-minutes: 35
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches source version metadata
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -notmatch '^v(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$') {
+            throw "Unexpected tag format: $env:RELEASE_TAG"
+          }
+          $baseVer = $Matches[1]
+          $meta = Get-Content -Raw -LiteralPath 'src/app_metadata.hpp'
+          $iss  = Get-Content -Raw -LiteralPath 'installer/PodMotion.iss'
+          $rc   = Get-Content -Raw -LiteralPath 'resources/version.rcinc'
+
+          if ($meta -notmatch [regex]::Escape("version_string[] = L`"$baseVer`"")) {
+            throw "src/app_metadata.hpp version_string does not match $baseVer"
+          }
+          if ($iss -notmatch "(?m)^AppVersion=$([regex]::Escape($baseVer))\r?$") {
+            throw "installer/PodMotion.iss AppVersion does not match $baseVer"
+          }
+          if ($rc -notmatch [regex]::Escape("VALUE `"ProductVersion`", `"$baseVer.0`"")) {
+            throw "resources/version.rcinc ProductVersion does not match $baseVer.0"
+          }
+          Write-Host "Verified source version metadata matches tag $env:RELEASE_TAG ($baseVer)"
+
+      - name: Prepare pinned LLVM-MinGW and packaging tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '20261117'
+          $name = "llvm-mingw-$version-ucrt-x86_64"
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$name.zip" -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne '4d002e330a0f703625aa5ccbc37e96f8f824413e163bfc7336774aabd2c3a412') {
+            throw 'The LLVM-MinGW archive digest does not match the pinned Windows toolchain.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          "LLVM_MINGW=$env:RUNNER_TEMP/$name" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (!(Get-Command mingw32-make.exe, make.exe -ErrorAction SilentlyContinue)) {
+            choco install make --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and !(Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run Windows unit, pipe-relay, and rollback tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $make = Get-Command mingw32-make.exe -ErrorAction SilentlyContinue
+          if (!$make) { $make = Get-Command make.exe }
+          $toolchain = $env:LLVM_MINGW
+          $compiler = "$toolchain/bin/x86_64-w64-mingw32-clang++.exe"
+          $env:Path = "$toolchain/bin;$toolchain/x86_64-w64-mingw32/bin;$env:Path"
+          & $make.Source -j2 "CXX=$compiler" "WIN_CXX=$compiler" windows-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release ZIP, installer, and SHA-256 manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $make = Get-Command mingw32-make.exe -ErrorAction SilentlyContinue
+          if (!$make) { $make = Get-Command make.exe }
+          & $make.Source "LLVM_MINGW=$env:LLVM_MINGW" installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $files = @('PodMotion-Setup-x64.exe', 'PodMotion-win64.zip')
+          $lines = foreach ($f in $files) {
+            $p = Join-Path 'build' $f
+            if (!(Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing release asset: $p" }
+            $hash = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f"
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path 'build') 'PodMotion-SHA256SUMS.txt'), $lines, $utf8NoBom)
+          Get-Content -LiteralPath 'build/PodMotion-SHA256SUMS.txt'
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PodMotion-release-win64
+          if-no-files-found: error
+          path: |
+            build/PodMotion-Setup-x64.exe
+            build/PodMotion-win64.zip
+            build/PodMotion-SHA256SUMS.txt
+
+      - name: Attest build provenance
+        if: github.ref_type == 'tag'
+        continue-on-error: ${{ github.event.repository.private }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            build/PodMotion-Setup-x64.exe
+            build/PodMotion-win64.zip
+
+      - name: Create or upload GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isPrerelease = $env:RELEASE_TAG -match '-'
+          $sums = (Get-Content -Raw -LiteralPath 'build/PodMotion-SHA256SUMS.txt').Trim()
+
+          $template = @'
+          ### Downloads (Windows 11 x64)
+          - **`PodMotion-Setup-x64.exe`** — Recommended graphical installer (English & Simplified Chinese, auto-detects USB Bluetooth controllers, supports in-place upgrades & one-click OEM recovery).
+          - **`PodMotion-win64.zip`** — Portable archive with CLI tools, PowerShell setup scripts, and verified signed `usbip-win2` dependency.
+          - **`PodMotion-SHA256SUMS.txt`** — SHA-256 checksums for integrity verification.
+
+          ### SHA-256 Checksums
+          ```text
+          __SUMS__
+          ```
+
+          Verify in PowerShell (`Get-FileHash -Algorithm SHA256 .\PodMotion-Setup-x64.exe`) or verify GitHub build provenance (`gh attestation verify PodMotion-Setup-x64.exe --repo __REPO__`).
+          Documentation: [README](https://github.com/__REPO__/blob/__TAG__/README.md) · [FAQ](https://github.com/__REPO__/blob/__TAG__/docs/FAQ.md) · [Changelog](https://github.com/__REPO__/blob/__TAG__/CHANGELOG.md)
+
+          <details>
+          <summary><strong>简体中文说明 (Simplified Chinese)</strong></summary>
+
+          - **`PodMotion-Setup-x64.exe`** — 推荐使用的图形安装向导（支持中英双语自动切换、USB 蓝牙控制器自动识别、免卸载覆盖升级与一键恢复原厂蓝牙）。
+          - **`PodMotion-win64.zip`** — 免安装便携压缩包（含命令行探针、PowerShell 脚本与经签名校验的 `usbip-win2` 依赖）。
+          - **`PodMotion-SHA256SUMS.txt`** — SHA-256 哈希校验清单。
+
+          中文文档：[中文主页说明](https://github.com/__REPO__/blob/__TAG__/README.zh-CN.md) · [常见问题解答 FAQ](https://github.com/__REPO__/blob/__TAG__/docs/FAQ.zh-CN.md) · [改动记录](https://github.com/__REPO__/blob/__TAG__/CHANGELOG.zh-CN.md)
+          </details>
+          '@
+          $notes = ($template -replace '(?m)^          ', '').Replace('__SUMS__', $sums).Replace('__REPO__', $env:REPO).Replace('__TAG__', $env:RELEASE_TAG)
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesFile, $notes, [System.Text.UTF8Encoding]::new($false))
+
+          gh release view $env:RELEASE_TAG --repo $env:REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG `
+              build/PodMotion-Setup-x64.exe `
+              build/PodMotion-win64.zip `
+              build/PodMotion-SHA256SUMS.txt `
+              --clobber --repo $env:REPO
+          } else {
+            $createArgs = @(
+              'release', 'create', $env:RELEASE_TAG,
+              'build/PodMotion-Setup-x64.exe',
+              'build/PodMotion-win64.zip',
+              'build/PodMotion-SHA256SUMS.txt',
+              '--repo', $env:REPO,
+              '--title', "PodMotion $env:RELEASE_TAG",
+              '--notes-file', $notesFile,
+              '--generate-notes'
+            )
+            if ($isPrerelease) { $createArgs += '--prerelease' }
+            & gh @createArgs
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

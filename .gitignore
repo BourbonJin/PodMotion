@@ -1,0 +1,17 @@
+.DS_Store
+.cache/
+__pycache__/
+compile_commands.json
+/build/
+/dist/
+/outputs/
+
+# Prevent accidental staging of secrets, certificates, or local debug logs
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.cer
+*.log

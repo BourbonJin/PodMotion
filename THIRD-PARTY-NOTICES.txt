@@ -1,0 +1,59 @@
+Third-party notices for PodMotion Windows x64
+
+usbip-win2 v.0.9.8.1
+--------------------
+The distribution carries the upstream USBip-0.9.8.1-x64.exe byte for byte.
+Upstream ships the WHLK-certified x64 usbip2_ude and usbip2_filter drivers
+inside this installer, together with its user-space tools and optional
+Microsoft Visual C++ Redistributable.
+Release and source: https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1
+Payload hashes: UsbipWin2.psd1
+
+Toolchain runtime
+-----------------
+Official PodMotion release builds use LLVM-MinGW (LLVM 23.1.6, 20261117).
+The LLVM runtime uses Apache-2.0 with LLVM exceptions. MinGW-w64 runtime
+and winpthreads notices are included in the release package's licenses
+directory.
+Toolchain source: https://github.com/mstorsjo/llvm-mingw/releases/tag/20261117
+
+Developer cross-builds produced with GCC-based MinGW-w64 link libgcc and
+libstdc++ under the GNU General Public License v3 with the GCC Runtime
+Library Exception, alongside MinGW-w64 runtime and winpthreads.
+
+External tools & trademarks
+---------------------------
+OpenTrack is an optional external utility installed separately by users who
+want TrackIR / FreeTrack game camera integration. The release contains no
+OpenTrack binaries or source tree, and no custom unsigned kernel drivers.
+Windows WinUSB and the user's OEM Bluetooth driver are components supplied
+independently of this project.
+AirPods is a trademark of Apple Inc. PodMotion is an independent open-source
+project and is not affiliated with or endorsed by Apple Inc.
+
+usbip-win2 upstream license
+---------------------------
+BSD 2-Clause License
+
+Copyright (c) 2021-2026, Vadym Hrynchyshyn <vadimgrn@gmail.com>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
