@@ -1,6 +1,6 @@
 # Contributing & Hardware Compatibility Reports
 
-**English** | [简体中文](CONTRIBUTING.zh-CN.md) · [Back to README](README.md)
+[Back to README](README.md) · [简体中文主页](docs/zh-CN/README.md)
 
 ---
 

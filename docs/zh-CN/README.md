@@ -1,4 +1,4 @@
-<img src="docs/assets/logo.svg" alt="PodMotion Logo" width="76" align="left" />
+<img src="../assets/logo.svg" alt="PodMotion Logo" width="76" align="left" />
 
 # PodMotion · AirPods 实时空间姿态传感器与遥测中枢
 
@@ -8,9 +8,9 @@
 [![Latest Release](https://img.shields.io/github/v/release/BourbonJin/PodMotion?label=release)](https://github.com/BourbonJin/PodMotion/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0B0B0D)](https://github.com/BourbonJin/PodMotion/releases/latest)
 [![Kernel Security](https://img.shields.io/badge/Secure%20Boot-ON%20%7C%20Signed%20Drivers%20Only-10B981)](#安全模型与恢复保障)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](../../LICENSE)
 
-[English](README.md) | **简体中文** · [常见问题 FAQ](docs/FAQ.zh-CN.md) · [硬件兼容说明](docs/ADAPTERS.zh-CN.md) · [系统架构](docs/ARCHITECTURE.zh-CN.md) · [下载发行版](https://github.com/BourbonJin/PodMotion/releases)
+[English](../../README.md) | **简体中文** · [常见问题 FAQ](FAQ.md) · [硬件兼容说明](../ADAPTERS.md) · [系统架构](../ARCHITECTURE.md) · [下载发行版](https://github.com/BourbonJin/PodMotion/releases)
 
 ---
 
@@ -40,7 +40,7 @@
 | **AirPods / 耳机** | **已真机验证** | AirPods Pro 3（Apple PID `0x2027`） | 默认命中 `SensorDataWX` 服务 `16`（50 Hz），支持三轴四元数姿态与左右耳/充电盒电量通知。 |
 | **AirPods / 耳机** | **实验性支持** | AirPods Pro 1/2、AirPods 3/4、AirPods Max、Beats Fit Pro | 内置 `16 -> 14 -> 6` 服务号自动回退探测并按设备记忆。 |
 
-欢迎测试其他蓝牙网卡或 AirPods 型号后通过 [硬件兼容性反馈模板](https://github.com/BourbonJin/PodMotion/issues/new?template=adapter-report.yml) 提交脱敏报告，详情见 [蓝牙适配器说明](docs/ADAPTERS.zh-CN.md)。
+欢迎测试其他蓝牙网卡或 AirPods 型号后通过 [硬件兼容性反馈模板](https://github.com/BourbonJin/PodMotion/issues/new?template=adapter-report.yml) 提交脱敏报告，详情见 [蓝牙适配器说明](../ADAPTERS.md)。
 
 ---
 
@@ -104,6 +104,6 @@ while True:
 
 ## 开源许可与文档导航
 
-- 本项目基于 [MIT License](LICENSE) 开源免费发布 · [常见问题 FAQ](docs/FAQ.zh-CN.md) · [English FAQ](docs/FAQ.md) · [系统架构](docs/ARCHITECTURE.zh-CN.md) · [开发与编译指南](docs/DEVELOPMENT.zh-CN.md) · [真机验收清单](docs/HARDWARE-ACCEPTANCE.zh-CN.md) · [蓝牙适配器说明](docs/ADAPTERS.zh-CN.md) · [改动记录](CHANGELOG.zh-CN.md) · [安全说明](SECURITY.zh-CN.md) · [贡献指南](CONTRIBUTING.zh-CN.md) · [第三方许可证声明](THIRD-PARTY-NOTICES.txt)
+- 本项目基于 [MIT License](../../LICENSE) 开源免费发布 · [常见问题 FAQ](FAQ.md) · [English FAQ](../FAQ.md) · [系统架构](../ARCHITECTURE.md) · [开发与编译指南](../DEVELOPMENT.md) · [真机验收清单](../HARDWARE-ACCEPTANCE.md) · [蓝牙适配器说明](../ADAPTERS.md) · [改动记录](../../CHANGELOG.md) · [安全说明](../../SECURITY.md) · [贡献指南](../../CONTRIBUTING.md) · [第三方许可证声明](../../THIRD-PARTY-NOTICES.txt)
 
 > 商标声明：Apple、AirPods、AirPods Pro 与 AirPods Max 是 Apple Inc. 的注册商标。本项目为独立开源传感器工具，与 Apple Inc. 无任何关联、赞助或背书关系。

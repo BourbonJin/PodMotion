@@ -12,7 +12,7 @@
 [![Kernel Security](https://img.shields.io/badge/Secure%20Boot-ON%20%7C%20Signed%20Drivers%20Only-10B981)](#security--driver-model)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**English** | [简体中文](README.zh-CN.md) · [FAQ](docs/FAQ.md) · [Hardware Compatibility](docs/ADAPTERS.md) · [Architecture](docs/ARCHITECTURE.md) · [Releases](https://github.com/BourbonJin/PodMotion/releases)
+**English** | [简体中文](docs/zh-CN/README.md) · [FAQ](docs/FAQ.md) · [Hardware Compatibility](docs/ADAPTERS.md) · [Architecture](docs/ARCHITECTURE.md) · [Releases](https://github.com/BourbonJin/PodMotion/releases)
 
 ---
 
@@ -121,7 +121,7 @@ Each frame emits 48 bytes of little-endian IEEE-754 `double[6]`:
 
 ## Documentation & Building from Source
 
-- [Frequently Asked Questions (FAQ)](docs/FAQ.md) · [常见问题解答 (中文)](docs/FAQ.zh-CN.md)
+- [Frequently Asked Questions (FAQ)](docs/FAQ.md) · [常见问题解答 (中文)](docs/zh-CN/FAQ.md)
 - [System Architecture](docs/ARCHITECTURE.md)
 - [Bluetooth Adapters & Headsets](docs/ADAPTERS.md)
 - [Hardware Acceptance & Recovery Checklist](docs/HARDWARE-ACCEPTANCE.md)

@@ -4,7 +4,7 @@ contact_links:
     url: https://github.com/BourbonJin/PodMotion/blob/main/docs/FAQ.md
     about: Answers on Secure Boot, WinUSB, microphone behavior, OpenTrack #2130, calibration, and OEM Bluetooth recovery.
   - name: 常见问题解答（中文 FAQ）
-    url: https://github.com/BourbonJin/PodMotion/blob/main/docs/FAQ.zh-CN.md
+    url: https://github.com/BourbonJin/PodMotion/blob/main/docs/zh-CN/FAQ.md
     about: 关于驱动签名、立体声与麦克风、OpenTrack 配置、快速俯仰校准及一键恢复原厂蓝牙的详细说明。
   - name: GitHub Discussions (Q&A & Showcases)
     url: https://github.com/BourbonJin/PodMotion/discussions

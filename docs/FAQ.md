@@ -1,6 +1,6 @@
 # PodMotion — Frequently Asked Questions (FAQ)
 
-**English** | [简体中文](FAQ.zh-CN.md) · [Back to README](../README.md)
+**English** | [简体中文](zh-CN/FAQ.md) · [Back to README](../README.md)
 
 ---
 

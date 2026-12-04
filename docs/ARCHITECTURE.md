@@ -1,6 +1,6 @@
 # System Architecture & Security Boundaries
 
-**English** | [简体中文](ARCHITECTURE.zh-CN.md) · [Back to README](../README.md)
+[Back to README](../README.md) · [简体中文主页](zh-CN/README.md)
 
 ---
 

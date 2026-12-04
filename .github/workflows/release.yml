@@ -171,7 +171,7 @@ jobs:
           - **`PodMotion-win64.zip`** — 免安装便携压缩包（含命令行探针、PowerShell 脚本与经签名校验的 `usbip-win2` 依赖）。
           - **`PodMotion-SHA256SUMS.txt`** — SHA-256 哈希校验清单。
 
-          中文文档：[中文主页说明](https://github.com/__REPO__/blob/__TAG__/README.zh-CN.md) · [常见问题解答 FAQ](https://github.com/__REPO__/blob/__TAG__/docs/FAQ.zh-CN.md) · [改动记录](https://github.com/__REPO__/blob/__TAG__/CHANGELOG.zh-CN.md)
+          中文文档：[中文主页说明](https://github.com/__REPO__/blob/__TAG__/docs/zh-CN/README.md) · [常见问题解答 FAQ](https://github.com/__REPO__/blob/__TAG__/docs/zh-CN/FAQ.md) · [Changelog](https://github.com/__REPO__/blob/__TAG__/CHANGELOG.md)
           </details>
           '@
           $notes = ($template -replace '(?m)^          ', '').Replace('__SUMS__', $sums).Replace('__REPO__', $env:REPO).Replace('__TAG__', $env:RELEASE_TAG)

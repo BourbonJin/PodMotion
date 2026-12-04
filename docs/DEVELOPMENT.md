@@ -1,6 +1,6 @@
 # Build & Development Guide (macOS / Linux / Windows)
 
-**English** | [简体中文](DEVELOPMENT.zh-CN.md) · [Back to README](../README.md)
+[Back to README](../README.md) · [简体中文主页](zh-CN/README.md)
 
 ---
 

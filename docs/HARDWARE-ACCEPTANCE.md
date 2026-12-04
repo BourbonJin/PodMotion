@@ -1,6 +1,6 @@
 # Hardware Acceptance, Hot-Update & Recovery Checklist
 
-**English** | [简体中文](HARDWARE-ACCEPTANCE.zh-CN.md) · [Back to README](../README.md)
+[Back to README](../README.md) · [简体中文主页](zh-CN/README.md)
 
 ---
 
