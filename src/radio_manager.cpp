@@ -1003,7 +1003,7 @@ public:
             if (!raw_log) throw std::runtime_error("Cannot open the radio service log");
             TimestampedLogBuf ts_buf(raw_log.rdbuf());
             std::ostream log(&ts_buf);
-            log << "PodMotionRadioService v0.3.0 starting (online_activation="
+            log << "PodMotionRadioService v0.3.1 starting (online_activation="
                 << (try_online_activation ? 1 : 0) << ")\n" << std::flush;
             report(SERVICE_RUNNING);
             try { RadioManager{}.run(events_, log, try_online_activation); }

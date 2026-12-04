@@ -83,6 +83,10 @@ int main() {
 
     check(client_storage::save_hotkey(ini, kb_spec), "initial keyboard hotkey saves cleanly");
     check(client_storage::save_recenter_sound(ini, true), "recenter chime toggle saves cleanly");
+    check(!client_storage::load_settings(ini).high_refresh_100hz, "high refresh defaults to 50 Hz (off)");
+    check(client_storage::save_high_refresh_100hz(ini, true), "100 Hz high refresh toggle saves cleanly");
+    check(client_storage::load_settings(ini).high_refresh_100hz, "100 Hz high refresh toggle round-trips");
+    check(client_storage::save_high_refresh_100hz(ini, false), "50 Hz restore saves cleanly");
 
     // Inject write failures at every intermediate step (0..8) when switching to joystick hotkey.
     for (std::size_t fail_step = 0; fail_step <= 8; ++fail_step) {

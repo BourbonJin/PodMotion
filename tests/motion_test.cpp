@@ -592,7 +592,7 @@ int main() {
               diag_text.find(L"JinSecretAirPods") == std::wstring::npos &&
               diag_text.find(L"MAC=XX:XX:XX:XX:XX:XX") != std::wstring::npos &&
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.0") != std::wstring::npos,
+              diag_text.find(L"PodMotion v0.3.1") != std::wstring::npos,
               "diagnostic summary strips PII while exposing backend rollback phase and stage");
 
         // Backend runtime status contract (PM-002, PM-005, PM-007)

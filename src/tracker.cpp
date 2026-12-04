@@ -20,7 +20,13 @@
 namespace tracker {
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr std::uint32_t sample_interval_us = 20'000;
+
+std::uint32_t sanitize_interval_us(std::uint32_t interval_us) noexcept {
+    if (interval_us < high_refresh_sample_interval_us || interval_us > 100'000u) {
+        return default_sample_interval_us;
+    }
+    return interval_us;
+}
 
 [[noreturn]] void system_error(const char* operation, DWORD code) {
     throw std::system_error(static_cast<int>(code), std::system_category(), operation);
@@ -185,8 +191,8 @@ std::vector<Device> devices() {
     return result;
 }
 
-Stream::Stream(std::uint64_t address, std::uint8_t service, HANDLE stop)
-    : stop_(stop), service_(service) {
+Stream::Stream(std::uint64_t address, std::uint8_t service, HANDLE stop, std::uint32_t interval_us)
+    : stop_(stop), service_(service), interval_us_(sanitize_interval_us(interval_us)) {
     io_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!io_event_) system_error("Creating an AAP completion event failed", GetLastError());
 
@@ -210,7 +216,7 @@ Stream::Stream(std::uint64_t address, std::uint8_t service, HANDLE stop)
         wait_or_cancel(stop_, 150);
         send_packet(aap::notifications, stop_);
         wait_or_cancel(stop_, 150);
-        send_packet(motion::service_request(service_, sample_interval_us, sequence_), stop_);
+        send_packet(motion::service_request(service_, interval_us_, sequence_), stop_);
     } catch (...) {
         CloseHandle(channel_);
         CloseHandle(io_event_);
@@ -229,11 +235,18 @@ void Stream::select_service(std::uint8_t next_service) {
     if (next_service == service_) return;
     send_packet(motion::service_request(service_, 0, ++sequence_), stop_);
     service_ = next_service;
-    send_packet(motion::service_request(service_, sample_interval_us, ++sequence_), stop_);
+    send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
+}
+
+void Stream::set_interval(std::uint32_t next_interval_us) {
+    const auto clamped = sanitize_interval_us(next_interval_us);
+    if (clamped == interval_us_) return;
+    interval_us_ = clamped;
+    send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
 }
 
 void Stream::nudge_service() {
-    send_packet(motion::service_request(service_, sample_interval_us, ++sequence_), stop_);
+    send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
 }
 
 void Stream::send_packet(motion::Bytes bytes, HANDLE cancel) {
@@ -265,7 +278,10 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
     const UdpOutput udp;
     auto now = Clock::now();
     motion::ServiceProbe probe(preferred_service, now);
-    Stream stream(address, probe.current(), stop);
+    const auto initial_interval = controls
+        ? controls->sample_interval_us.load(std::memory_order_relaxed)
+        : default_sample_interval_us;
+    Stream stream(address, probe.current(), stop, initial_interval);
     now = Clock::now();
     const auto session_origin = now;
     probe = motion::ServiceProbe(preferred_service, now);
@@ -286,6 +302,9 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
 
     std::array<std::uint8_t, 8192> buffer{};
     while (Clock::now() < until) {
+        if (controls) {
+            stream.set_interval(controls->sample_interval_us.load(std::memory_order_relaxed));
+        }
         const auto packet = stream.receive(buffer, 200);
         if (airpods::update_battery(packet, update.battery)) report(update);
         for (const auto& q : motion::decode(packet)) {

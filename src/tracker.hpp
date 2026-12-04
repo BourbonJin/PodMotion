@@ -19,6 +19,9 @@
 #include "udp_telemetry.hpp"
 
 namespace tracker {
+inline constexpr std::uint32_t default_sample_interval_us = 20'000;
+inline constexpr std::uint32_t high_refresh_sample_interval_us = 10'000;
+
 struct Cancelled {};
 
 class PoseUnavailable : public std::runtime_error {
@@ -43,13 +46,16 @@ std::vector<Device> devices();
 
 class Stream {
 public:
-    Stream(std::uint64_t address, std::uint8_t service, HANDLE stop);
+    Stream(std::uint64_t address, std::uint8_t service, HANDLE stop,
+           std::uint32_t interval_us = default_sample_interval_us);
     ~Stream();
     Stream(const Stream&) = delete;
     Stream& operator=(const Stream&) = delete;
     void select_service(std::uint8_t service);
+    void set_interval(std::uint32_t interval_us);
     void nudge_service();
     std::uint8_t service() const { return service_; }
+    std::uint32_t interval_us() const { return interval_us_; }
     motion::Bytes receive(std::span<std::uint8_t> buffer, DWORD timeout_ms);
 private:
     void send_packet(motion::Bytes bytes, HANDLE cancel);
@@ -58,6 +64,7 @@ private:
     HANDLE io_event_ = nullptr;
     HANDLE stop_;
     std::uint8_t service_;
+    std::uint32_t interval_us_ = default_sample_interval_us;
     std::uint8_t sequence_ = 1;
 };
 
@@ -81,6 +88,7 @@ struct Controls {
     std::atomic_bool recenter{false};
     std::atomic_bool hold_center{false};
     std::atomic_bool compensate_yaw_drift{true};
+    std::atomic<std::uint32_t> sample_interval_us{default_sample_interval_us};
 
     void apply_udp(const telemetry::UdpConfig& cfg) noexcept {
         udp_.store(telemetry::pack_udp_config(cfg), std::memory_order_relaxed);

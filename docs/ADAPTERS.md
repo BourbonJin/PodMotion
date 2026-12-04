@@ -14,7 +14,8 @@
 ## 2. Supported AirPods & Beats Models
 
 - **AirPods Pro 3 (`PID 0x2027`)**: **Verified**. Streams ~50 Hz 3-axis orientation quaternions over AAP `SensorDataWX` service `16` alongside left/right/case battery notifications and stereo A2DP audio.
-- **Other Spatial-Audio AirPods / Beats** (AirPods Pro 1st / 2nd Gen, AirPods 3rd / 4th Gen, AirPods Max, Beats Fit Pro): **Experimental**. PodMotion includes automatic AAP service probing (`16 -> 14 -> 6`) and remembers the working service ID per headset MAC address.
+- **AirPods 4 (ANC, `A3057`)**: **Verified**. Streams over AAP `SensorDataWX` service `16`, hardware-verified at both `50.0 Hz` (`20,000 μs`) and **`99.5 Hz`** (`10,000 μs`, `9.9 ms` median interval, single-frame packets) in **100 Hz High Refresh** mode.
+- **Other Spatial-Audio AirPods / Beats** (AirPods Pro 1st / 2nd Gen, AirPods 3rd Gen / 4th Gen non-ANC, AirPods Max, Beats Fit Pro): **Experimental**. PodMotion includes automatic AAP service probing (`16 -> 14 -> 6`) and remembers the working service ID per headset MAC address.
 - **Original AirPods (1st / 2nd Gen) & non-IMU earbuds**: Not supported (no onboard motion sensor hardware).
 
 For common questions about motherboard M.2 Bluetooth lanes, secondary USB dongles, and microphone routing, see the [FAQ](FAQ.md).

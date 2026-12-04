@@ -4,6 +4,12 @@
 
 ---
 
+## 0.3.1 — Live 100 Hz High Refresh Mode, AirPods 4 (ANC) Verification & Flight-Sim FAQ (2026-12-04)
+
+- **Live 50 Hz / 100 Hz High Refresh Toggle**: Added a **100 Hz High Refresh (`100 Hz 高刷新率`)** toggle in **Preferences** (persisted atomically in `podmotion.ini`, default `50 Hz`) that dynamically switches the AAP `SensorDataWX` request interval between `20,000 μs` (50 Hz) and `10,000 μs` (100 Hz) on the active stream without reconnecting Bluetooth.
+- **AirPods 4 (ANC, `A3057`) Promoted to Hardware-Verified**: End-to-end verified on AAP service `16` at both `50.0 Hz` and native **`99.5 Hz`** (`9.9 ms` median frame interval, `15.0 ms` P95, non-batched single-frame packets with half-step onboard IMU timestamps).
+- **DCS / Flight-Sim Accuracy FAQ**: Added an objective comparison table and guidance in `docs/FAQ.md` and `docs/zh-CN/FAQ.md` detailing PodMotion's Q15 angular resolution, 3-DOF vs. 6-DOF trade-offs, 50/100 Hz refresh rate, and yaw-drift mitigation compared with TrackIR 5, IR clips, and webcam AI trackers.
+
 ## 0.3.0 — PodMotion Spatial Motion Hub, Multi-Protocol UDP Telemetry & Precision D2D Client (2026-12-02)
 
 - **PodMotion Full-Stack Release**: Ships the `PodMotion.exe` desktop client, `PodMotionProbe.exe` CLI utility, `PodMotionRadio` Windows service, and bilingual `PodMotion-Setup-x64.exe` graphical installer with seamless in-place upgrades and transactional INI configuration persistence.

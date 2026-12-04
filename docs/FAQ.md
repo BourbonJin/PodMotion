@@ -66,8 +66,8 @@ Most desktop motherboards and laptops with M.2 Wi-Fi + Bluetooth cards (such as 
 > **Tip — Dedicated USB Dongle Option**: If your onboard Bluetooth adapter also connects your primary wireless mouse or keyboard, you can plug in an inexpensive secondary USB Bluetooth 5.x adapter and select *only* that dongle in `PodMotion-Setup-x64.exe`, leaving your onboard Bluetooth peripherals completely untouched.
 
 ### Which AirPods and Beats models work?
-- **Verified**: **AirPods Pro 3** (`PID 0x2027`, ~50 Hz on AAP service `16`).
-- **Experimental (Built-in Auto-Fallback)**: **AirPods Pro (1st & 2nd Gen)**, **AirPods (3rd & 4th Gen)**, **AirPods Max**, and **Beats Fit Pro**. PodMotion automatically probes AAP services `16 -> 14 -> 6` and caches the working service ID per headset.
+- **Verified**: **AirPods Pro 3** (`PID 0x2027`, ~50 Hz on AAP service `16`) and **AirPods 4 (ANC)** (`A3057`, AAP service `16`, verified at both `50.0 Hz` and `99.5 Hz` in 100 Hz High Refresh mode).
+- **Experimental (Built-in Auto-Fallback)**: **AirPods Pro (1st & 2nd Gen)**, **AirPods (3rd Gen & 4th Gen non-ANC)**, **AirPods Max**, and **Beats Fit Pro**. PodMotion automatically probes AAP services `16 -> 14 -> 6` and caches the working service ID per headset.
 - **Not Supported**: Original AirPods (1st & 2nd Gen) and non-Spatial-Audio earbuds that do not contain an onboard IMU motion coprocessor.
 
 ---
@@ -104,6 +104,27 @@ Because AirPods stream inertial gyroscope + gravity fusion (`3-DOF`) without an 
 
 ### Does PodMotion output 6-DOF positional translation (`X / Y / Z`)?
 AirPods hardware reports **3-DOF rotational orientation (`Yaw`, `Pitch`, `Roll`)**. In OpenTrack `double[6]` binary packets, translational channels `[X, Y, Z]` are fixed at `0.0`.
+
+### Can I increase the sampling rate from 50 Hz to 100 Hz?
+**Yes.** In **Preferences (`偏好`)**, toggle **100 Hz High Refresh (`100 Hz 高刷新率`)** — it switches live between `20,000 μs` (50 Hz default) and `10,000 μs` (100 Hz) over the active AAP channel without reconnecting Bluetooth.
+- On **AirPods 4 (ANC, `A3057`)**, 100 Hz mode delivers true physical sensor fusion updates at **99.5 Hz** (`9.9 ms` median arrival interval, `15.0 ms` P95, non-batched single-frame packets).
+- Some AirPods models or firmware versions may ignore the `10,000 μs` interval and remain at 50 Hz, and 100 Hz consumes slightly more Bluetooth ACL bandwidth and earbud battery. Default remains **50 Hz** for maximum compatibility and battery life.
+
+### How accurate is PodMotion as a DCS / flight-sim head tracker compared to dedicated gear (TrackIR 5, IR clips, or webcam AI tracking)?
+Think of PodMotion as a **wireless, headgear-free EDTracker-class 3-DOF inertial tracker** built from AirPods you already own — not a drop-in replacement for 6-DOF optical TrackIR 5 or VR:
+
+| Dimension | PodMotion (AirPods IMU) | TrackIR 5 / Active IR Clip | Webcam AI Tracking (NeuralNet / AITrack) |
+| --- | --- | --- | --- |
+| **Degrees of Freedom** | **3-DOF** (Yaw / Pitch / Roll only; no X/Y/Z lean) | **6-DOF** (lean around canopy rails & zoom into MFDs) | 6-DOF (higher translational jitter) |
+| **Angular Resolution** | **Q15 quaternion (`~0.0035°` quantization step)**, gravity-locked Pitch/Roll | Sub-pixel optical centroid | Medium (facial landmark jitter) |
+| **Refresh Rate** | **50 Hz** default / **100 Hz** toggle (`~9.9 ms` median on AirPods 4 ANC) | **120 Hz** (`~8.3 ms`, `< 10 ms` optical latency) | 30–60 Hz (plus neural inference latency) |
+| **Long-Term Yaw Drift** | Slight 6-axis gyro bias over long sorties (mitigated by online bias suppression + instant HOTAS recenter) | **Zero drift** (absolute optical anchor) | Zero long-term drift (prone to sudden jumps) |
+| **Lighting & Check-6 Robustness** | **Immune** to sunlight, dark rooms, glasses glare, and extreme check-6 head turns | Strong (can lose lock under harsh backlight or clip occlusion) | Weak (drops tracking in low light or past ~45° turns) |
+| **Hardware Cost & Comfort** | **Zero extra hardware / clips / hats** if you own AirPods | Wired/wireless IR clip or cap + camera | Webcam required |
+
+**Practical takeaway for DCS players**:
+- **Where dedicated IR gear (TrackIR 5 / DelanClip / Grass Monkey) genuinely wins**: true **6-DOF translation** (peeking around F-14 / A-10 canopy struts or leaning into MFDs), **120 Hz wired latency**, and **zero yaw drift** over multi-hour sorties.
+- **Where PodMotion shines**: angular smoothness and stability are far better than typical webcam AI trackers (steady HMCS/HUD aiming and smooth check-6 turns in any lighting without losing lock), with **100 Hz High Refresh** closing most of the smoothness gap on high-refresh monitors — all at zero additional hardware cost and zero headset clips. Bind a HOTAS button to PodMotion's **Recenter** and a hat/axis to DCS **Cockpit Zoom** for a very comfortable 3-DOF workflow.
 
 ---
 

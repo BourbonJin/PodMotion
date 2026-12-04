@@ -81,6 +81,7 @@ enum class ActionId : int {
 
     // Preferences tab
     capture_hotkey,
+    toggle_high_refresh,
     toggle_invert_roll,
     toggle_sound,
     toggle_autostart,
@@ -287,6 +288,10 @@ public:
         logon_enabled_ = client_storage::is_run_at_logon_enabled(exe_path_);
 
         controls_.invert_roll.store(settings_.invert_roll, std::memory_order_relaxed);
+        controls_.sample_interval_us.store(
+            settings_.high_refresh_100hz ? tracker::high_refresh_sample_interval_us
+                                         : tracker::default_sample_interval_us,
+            std::memory_order_relaxed);
         controls_.apply_udp(settings_.udp);
 
         apply_theme();
@@ -1049,6 +1054,15 @@ private:
             case ActionId::capture_hotkey:
                 if (capturing_hotkey_) cancel_hotkey_capture();
                 else begin_hotkey_capture();
+                break;
+            case ActionId::toggle_high_refresh:
+                settings_.high_refresh_100hz = !settings_.high_refresh_100hz;
+                controls_.sample_interval_us.store(
+                    settings_.high_refresh_100hz ? tracker::high_refresh_sample_interval_us
+                                                 : tracker::default_sample_interval_us,
+                    std::memory_order_relaxed);
+                client_storage::save_high_refresh_100hz(settings_path_, settings_.high_refresh_100hz);
+                invalidate_window();
                 break;
             case ActionId::toggle_invert_roll:
                 settings_.invert_roll = !settings_.invert_roll;
@@ -2184,48 +2198,52 @@ private:
     }
 
     void draw_preference_switch(ActionId id, float y, std::wstring_view title, std::wstring_view detail,
-                                bool checked, bool enabled = true) {
-        add_zone(id, 32.0f, y + 1.0f, 476.0f, 41.0f, enabled);
+                                bool checked, bool enabled = true, float row_h = 38.0f) {
+        add_zone(id, 32.0f, y + 1.0f, 476.0f, row_h - 1.0f, enabled);
         const bool hovered = enabled && (hover_id_ == id || press_id_ == id);
-        if (hovered) d2d_.fill_rect(32.0f, y + 2.0f, 476.0f, 39.0f, 5.0f, pal_.surface_hover);
-        d2d_.text(title, d2d_.fmt_label(), 36.0f, y, 186.0f, 42.0f, pal_.text_primary);
-        d2d_.text(detail, d2d_.fmt_caption(), 225.0f, y, 242.0f, 42.0f, pal_.text_secondary, Align::left, false, true);
-        d2d_.draw_switch(474.0f, y + 12.5f, checked, enabled, hovered, pal_);
+        if (hovered) d2d_.fill_rect(32.0f, y + 2.0f, 476.0f, row_h - 3.0f, 5.0f, pal_.surface_hover);
+        d2d_.text(title, d2d_.fmt_label(), 36.0f, y, 186.0f, row_h, pal_.text_primary);
+        d2d_.text(detail, d2d_.fmt_caption(), 225.0f, y, 242.0f, row_h, pal_.text_secondary, Align::left, false, true);
+        d2d_.draw_switch(474.0f, y + (row_h - 17.0f) * 0.5f, checked, enabled, hovered, pal_);
     }
 
     void paint_prefs_tab() {
         const auto& s = tr();
-        d2d_.text(s.prefs_pose_section, d2d_.fmt_label(), 20.0f, 58.0f, 260.0f, 22.0f, pal_.text_primary);
-        d2d_.panel(20.0f, 86.0f, 500.0f, 145.0f, 8.0f, pal_.surface_1, pal_.hairline);
-        d2d_.text(s.label_recenter_hotkey, d2d_.fmt_label(), 36.0f, 88.0f, 180.0f, 28.0f, pal_.text_primary);
+        d2d_.text(s.prefs_pose_section, d2d_.fmt_label(), 20.0f, 54.0f, 260.0f, 20.0f, pal_.text_primary);
+        d2d_.panel(20.0f, 78.0f, 500.0f, 168.0f, 8.0f, pal_.surface_1, pal_.hairline);
+        d2d_.text(s.label_recenter_hotkey, d2d_.fmt_label(), 36.0f, 80.0f, 180.0f, 26.0f, pal_.text_primary);
         const auto hotkey_color = hotkey_error_ ? pal_.status_warn : pal_.text_secondary;
         d2d_.text(hotkey_note_.empty() ? std::wstring_view(s.hotkey_default_hint) : std::wstring_view(hotkey_note_),
-                  d2d_.fmt_caption(), 36.0f, 119.0f, 468.0f, 21.0f, hotkey_color);
-        add_zone(ActionId::capture_hotkey, 288.0f, 92.0f, 216.0f, 26.0f, !calibrating_);
+                  d2d_.fmt_caption(), 36.0f, 108.0f, 468.0f, 20.0f, hotkey_color);
+        add_zone(ActionId::capture_hotkey, 288.0f, 83.0f, 216.0f, 25.0f, !calibrating_);
         const bool hotkey_hover = !calibrating_ && (hover_id_ == ActionId::capture_hotkey || press_id_ == ActionId::capture_hotkey);
-        d2d_.panel(288.0f, 92.0f, 216.0f, 26.0f, 5.0f,
+        d2d_.panel(288.0f, 83.0f, 216.0f, 25.0f, 5.0f,
                    capturing_hotkey_ ? pal_.accent_muted : (hotkey_hover ? pal_.surface_hover : pal_.surface_2),
                    capturing_hotkey_ ? pal_.accent : pal_.hairline_strong);
         const auto hotkey_label = capturing_hotkey_
             ? (std::wstring(s.hotkey_capturing_prefix) + current_hotkey_label())
             : (current_hotkey_label() + s.hotkey_change_suffix);
-        d2d_.text(hotkey_label, d2d_.fmt_caption(), 294.0f, 92.0f, 204.0f, 26.0f,
+        d2d_.text(hotkey_label, d2d_.fmt_caption(), 294.0f, 83.0f, 204.0f, 25.0f,
                   calibrating_ ? pal_.text_disabled : pal_.text_primary, Align::center, false, true);
-        d2d_.hline(36.0f, 504.0f, 145.0f, pal_.hairline);
+        d2d_.hline(36.0f, 504.0f, 132.0f, pal_.hairline);
 
-        draw_preference_switch(ActionId::toggle_invert_roll, 145.0f, s.pref_invert_roll, s.pref_invert_roll_desc,
+        draw_preference_switch(ActionId::toggle_high_refresh, 132.0f, s.pref_high_refresh,
+                               settings_.high_refresh_100hz ? s.pref_high_refresh_on_desc : s.pref_high_refresh_off_desc,
+                               settings_.high_refresh_100hz, !calibrating_);
+        d2d_.hline(36.0f, 504.0f, 170.0f, pal_.hairline);
+        draw_preference_switch(ActionId::toggle_invert_roll, 170.0f, s.pref_invert_roll, s.pref_invert_roll_desc,
                                settings_.invert_roll, !calibrating_);
-        d2d_.hline(36.0f, 504.0f, 187.0f, pal_.hairline);
-        draw_preference_switch(ActionId::toggle_sound, 187.0f, s.pref_chime, s.pref_chime_desc,
+        d2d_.hline(36.0f, 504.0f, 208.0f, pal_.hairline);
+        draw_preference_switch(ActionId::toggle_sound, 208.0f, s.pref_chime, s.pref_chime_desc,
                                settings_.recenter_sound);
 
-        d2d_.text(s.prefs_window_section, d2d_.fmt_label(), 20.0f, 242.0f, 260.0f, 22.0f, pal_.text_primary);
-        d2d_.panel(20.0f, 270.0f, 500.0f, 126.0f, 8.0f, pal_.surface_1, pal_.hairline);
-        draw_preference_switch(ActionId::toggle_close_to_tray, 270.0f, s.pref_close_tray,
+        d2d_.text(s.prefs_window_section, d2d_.fmt_label(), 20.0f, 254.0f, 260.0f, 20.0f, pal_.text_primary);
+        d2d_.panel(20.0f, 278.0f, 500.0f, 118.0f, 8.0f, pal_.surface_1, pal_.hairline);
+        draw_preference_switch(ActionId::toggle_close_to_tray, 278.0f, s.pref_close_tray,
                                settings_.close_to_tray ? s.pref_close_tray_on_desc : s.pref_close_tray_off_desc,
                                settings_.close_to_tray);
-        d2d_.hline(36.0f, 504.0f, 312.0f, pal_.hairline);
-        draw_preference_switch(ActionId::toggle_autostart, 312.0f, s.pref_autostart, s.pref_autostart_desc,
+        d2d_.hline(36.0f, 504.0f, 316.0f, pal_.hairline);
+        draw_preference_switch(ActionId::toggle_autostart, 316.0f, s.pref_autostart, s.pref_autostart_desc,
                                logon_enabled_);
         d2d_.hline(36.0f, 504.0f, 354.0f, pal_.hairline);
 
@@ -2236,7 +2254,7 @@ private:
                               Icon::copy, copied_diag_ ? s.btn_copied_short : s.btn_copy_diagnostics, copied_diag_);
         draw_icon_chip_button(ActionId::open_data_dir, 406.0f, 362.0f, 98.0f, 26.0f,
                               Icon::external, s.btn_config_dir);
-        d2d_.text(system_note_, d2d_.fmt_caption(), 20.0f, 406.0f, 500.0f, 18.0f, pal_.status_warn);
+        d2d_.text(system_note_, d2d_.fmt_caption(), 20.0f, 404.0f, 500.0f, 18.0f, pal_.status_warn);
     }
 
     void paint_scene() {

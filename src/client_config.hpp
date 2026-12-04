@@ -60,6 +60,7 @@ struct JoystickButtonSpec {
 
 struct ClientSettings {
     bool invert_roll = true;
+    bool high_refresh_100hz = false;
     bool auto_track = true;
     std::uint64_t saved_device = 0;
     std::uint64_t last_successful_device = 0;

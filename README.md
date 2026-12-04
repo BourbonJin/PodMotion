@@ -33,16 +33,16 @@
 
 ---
 
-## Hardware Compatibility Status (`v0.3.0`)
+## Hardware Compatibility Status (`v0.3.1`)
 
 PodMotion separates hardware support into **Verified** (hardware-tested end-to-end) and **Experimental** (supported by the standard HCI transport engine, actively collecting community reports):
 
 | Component | Tier | Hardware / Models | Notes |
 | --- | --- | --- | --- |
-| **USB Bluetooth Controller** | **Verified** | MediaTek Composite (`USB\VID_0489&PID_E111&MI_00`) | End-to-end verified on Windows 11 24H2–26H2 (`~50.2 Hz`, A2DP stereo + AAP pose, sleep-command `0xFC38` guard, hot-update, OEM restore). |
+| **USB Bluetooth Controller** | **Verified** | MediaTek Composite (`USB\VID_0489&PID_E111&MI_00`) | End-to-end verified on Windows 11 24H2–26H2 (`50 Hz` / `100 Hz` AAP pose + A2DP stereo, sleep-command `0xFC38` guard, hot-update, OEM restore). |
 | **USB Bluetooth Controller** | **Experimental** | Intel (`8087:*`, incl. AX200/AX201/AX210/BE200 USB BT), Realtek (`0BDA:*`), MediaTek (`0E8D:*`), CSR/Broadcom (`Class E0 / SubClass 01 / Prot 01`) | Selectable directly in `PodMotion-Setup-x64.exe` via `standard_hci` policy. Keep a wired mouse/keyboard handy during initial setup. |
-| **AirPods / Headsets** | **Verified** | AirPods Pro 3 (`PID 0x2027`) | Uses `SensorDataWX` service `16` (~50 Hz) + left/right/case battery notifications. |
-| **AirPods / Headsets** | **Experimental** | AirPods Pro (1st / 2nd Gen), AirPods (3rd / 4th Gen), AirPods Max, Beats Fit Pro | Automatic AAP service fallback (`16 -> 14 -> 6`) built in and cached per device MAC. |
+| **AirPods / Headsets** | **Verified** | AirPods Pro 3 (`PID 0x2027`), AirPods 4 (ANC, `A3057`) | Uses `SensorDataWX` service `16` + battery notifications. AirPods 4 (ANC) verified at both `50.0 Hz` and `99.5 Hz` (`100 Hz High Refresh` mode). |
+| **AirPods / Headsets** | **Experimental** | AirPods Pro (1st / 2nd Gen), AirPods (3rd Gen / 4th Gen non-ANC), AirPods Max, Beats Fit Pro | Automatic AAP service fallback (`16 -> 14 -> 6`) built in and cached per device MAC. |
 
 Tested another USB Bluetooth adapter or AirPods model? Submit a redacted report via the [Hardware Compatibility Issue Template](https://github.com/BourbonJin/PodMotion/issues/new?template=adapter-report.yml) — see [docs/ADAPTERS.md](docs/ADAPTERS.md).
 

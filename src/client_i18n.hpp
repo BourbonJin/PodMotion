@@ -190,6 +190,9 @@ struct Strings {
     const wchar_t* hotkey_in_use_err;
     const wchar_t* hotkey_save_err;
     const wchar_t* hotkey_saved_note;
+    const wchar_t* pref_high_refresh;
+    const wchar_t* pref_high_refresh_on_desc;
+    const wchar_t* pref_high_refresh_off_desc;
     const wchar_t* pref_invert_roll;
     const wchar_t* pref_invert_roll_desc;
     const wchar_t* pref_chime;
@@ -307,6 +310,7 @@ inline constexpr Strings zh_cn_strings{
     L"快捷键已被占用，请换一个组合。",
     L"保存失败，请检查配置目录后重试。",
     L"回中快捷键已保存。",
+    L"100 Hz 高刷新率", L"实时 100 Hz · 部分型号可能保持 50 Hz", L"默认 50 Hz · 开启后切换为 100 Hz",
     L"侧倾轴反向", L"反转左右倾角的输出方向",
     L"回中提示音", L"回中时播放提示音",
     L"窗口与系统",
@@ -418,6 +422,7 @@ inline constexpr Strings en_us_strings{
     L"Shortcut is already in use by another app.",
     L"Could not save shortcut. Check config folder permissions.",
     L"Recenter shortcut saved.",
+    L"100 Hz High Refresh", L"Live 100 Hz · Some models cap at 50 Hz", L"Default 50 Hz · Enable for 100 Hz",
     L"Invert Roll Axis", L"Reverse left/right head tilt output",
     L"Recenter Chime", L"Play a subtle tone on recenter",
     L"Window & System",

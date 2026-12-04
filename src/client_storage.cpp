@@ -278,6 +278,7 @@ bool resolve_english_ui(client_config::UiLanguage lang) {
 client_config::ClientSettings load_settings(const std::filesystem::path& settings_ini) {
     client_config::ClientSettings result;
     result.invert_roll = GetPrivateProfileIntW(L"tracking", L"invert-roll", 1, settings_ini.c_str()) != 0;
+    result.high_refresh_100hz = GetPrivateProfileIntW(L"tracking", L"high-refresh-100hz", 0, settings_ini.c_str()) != 0;
     result.auto_track = GetPrivateProfileIntW(L"startup", L"auto-track", 1, settings_ini.c_str()) != 0;
     if (const auto parsed = bluetooth::parse_address(read_ini_string(settings_ini, L"tracking", L"device"))) {
         result.saved_device = *parsed;
@@ -350,6 +351,11 @@ std::uint8_t load_device_service(const std::filesystem::path& settings_ini, std:
 
 bool save_invert_roll(const std::filesystem::path& settings_ini, bool invert) {
     const KeyValue kv[]{{L"invert-roll", invert ? L"1" : L"0"}};
+    return atomic_update_ini(settings_ini, L"tracking", kv);
+}
+
+bool save_high_refresh_100hz(const std::filesystem::path& settings_ini, bool enabled) {
+    const KeyValue kv[]{{L"high-refresh-100hz", enabled ? L"1" : L"0"}};
     return atomic_update_ini(settings_ini, L"tracking", kv);
 }
 
