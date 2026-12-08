@@ -17,7 +17,7 @@ inline bool valid_service_request(motion::Bytes packet, bool* active_stream = nu
     if (!std::equal(std::begin(motion::sensor_header), std::end(motion::sensor_header), packet.begin()))
         return false;
     const std::uint8_t service = packet[17];
-    if (service != 6 && service != 14 && service != 16) return false;
+    if (!motion::scannable_sensor_service(service)) return false;
     const std::uint8_t expected_prefix[] = {15, 0, 8};
     if (!std::equal(std::begin(expected_prefix), std::end(expected_prefix), packet.begin() + 10)) return false;
     // packet[13] is the 1-byte sequence number.

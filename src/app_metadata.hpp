@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
+#include <istream>
+#include <regex>
 #include <string>
 #include <string_view>
 
@@ -10,7 +13,7 @@
 
 namespace app_meta {
 inline constexpr wchar_t product_name[] = L"PodMotion";
-inline constexpr wchar_t version_string[] = L"0.3.1";
+inline constexpr wchar_t version_string[] = L"0.3.2";
 inline constexpr wchar_t window_title[] = L"PodMotion";
 
 inline constexpr wchar_t opentrack_download_url[] =
@@ -35,16 +38,79 @@ struct DiagnosticInput {
     std::size_t reconnects = 0;
     double yaw_drift_deg_s = 0.0;
     telemetry::UdpConfig udp{};
+    unsigned target_rate_hz = 50;
+    int udp_error = 0;
 };
 
-inline std::wstring build_redacted_diagnostics(const DiagnosticInput& in) {
+inline std::string redacted_service_log_tail(std::istream& log) {
+    constexpr std::streamoff read_limit = 8192;
+    constexpr std::size_t output_limit = 3584, line_limit = 32;
+    log.seekg(0, std::ios::end);
+    const auto end = log.tellg();
+    if (end <= 0) return {};
+    const auto size = std::min(static_cast<std::streamoff>(end), read_limit);
+    log.seekg(end - size);
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    log.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    bytes.resize(static_cast<std::size_t>(log.gcount()));
+    std::string_view tail(bytes);
+    if (end > read_limit) {
+        const auto newline = tail.find('\n');
+        if (newline == tail.npos) return {};
+        tail.remove_prefix(newline + 1);
+    }
+    const auto last_complete = tail.rfind('\n');
+    if (last_complete == tail.npos) return {};
+    tail = tail.substr(0, last_complete);
+
+    static const std::regex usb_instance(
+        R"((USB[\\#]VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(?:&MI_[0-9A-F]{2})?)([\\#])[^\s\\"'#,;)\]>]+)",
+        std::regex::icase);
+    static const std::regex mac(
+        R"((?:[0-9A-F]{2}:){5}[0-9A-F]{2}|(?:[0-9A-F]{2}-){5}[0-9A-F]{2}|[0-9A-F]{12,})",
+        std::regex::icase);
+    static const std::regex profile_path(
+        R"([A-Z]:[\\/](?:Users|Documents and Settings)[\\/].*)", std::regex::icase);
+
+    std::string result;
+    for (std::size_t count = 0; !tail.empty() && count < line_limit;) {
+        const auto previous = tail.rfind('\n');
+        auto line = previous == tail.npos ? tail : tail.substr(previous + 1);
+        tail = previous == tail.npos ? std::string_view{} : tail.substr(0, previous);
+        const auto end_of_text = line.find_last_not_of(" \t\r");
+        if (end_of_text == line.npos) continue;
+        line = line.substr(0, end_of_text + 1);
+        std::string safe = "<oversized log line omitted>";
+        if (line.size() <= output_limit) {
+            safe = std::regex_replace(std::string(line), usb_instance, "$1$2<redacted>");
+            safe = std::regex_replace(safe, mac, "XX:XX:XX:XX:XX:XX");
+            safe = std::regex_replace(safe, profile_path, "<profile path redacted>");
+            if (const auto control = safe.find("CTRL "); control != safe.npos) {
+                if (const auto payload = safe.find(" data=", control); payload != safe.npos) {
+                    safe.resize(payload);
+                    safe += " data=<redacted>";
+                }
+            }
+            for (char& ch : safe) {
+                if (const auto c = static_cast<unsigned char>(ch); c < 0x20 || c >= 0x7f) ch = '?';
+            }
+        }
+        if (result.size() + safe.size() + 2 > output_limit) break;
+        result.insert(0, safe + "\r\n");
+        ++count;
+    }
+    return result;
+}
+
+inline std::wstring build_redacted_diagnostics(const DiagnosticInput& in, std::istream* service_log = nullptr) {
     (void)in.redacted_address_hint;
     (void)in.raw_device_name;
 
-    wchar_t metrics[192]{};
+    wchar_t metrics[224]{};
     std::swprintf(metrics, std::size(metrics),
-                  L"%.1f Hz | longest_gap=%lld ms | reconnects=%llu | yaw_bias=%+.3f deg/s",
+                  L"%.1f Hz (target=%u Hz) | longest_gap=%lld ms | reconnects=%llu | yaw_bias=%+.3f deg/s",
                   std::isfinite(in.fps) ? in.fps : 0.0,
+                  in.target_rate_hz ? in.target_rate_hz : 50u,
                   in.longest_gap_ms,
                   static_cast<unsigned long long>(in.reconnects),
                   std::isfinite(in.yaw_drift_deg_s) ? in.yaw_drift_deg_s : 0.0);
@@ -85,7 +151,17 @@ inline std::wstring build_redacted_diagnostics(const DiagnosticInput& in) {
     out += metrics;
     out += L"\r\nUDP: ";
     out += telemetry::format_endpoint_summary(in.udp);
+    if (in.udp_error != 0) {
+        out += L" [sendto_err=" + std::to_wstring(in.udp_error) + L"]";
+    }
     out += L"\r\n";
+    if (service_log) {
+        const auto tail = redacted_service_log_tail(*service_log);
+        if (!tail.empty()) {
+            out += L"\r\nServiceLogTail:\r\n";
+            out.append(tail.begin(), tail.end());
+        }
+    }
     return out;
 }
 

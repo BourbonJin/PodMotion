@@ -131,23 +131,27 @@ public:
     UdpOutput(const UdpOutput&) = delete;
     UdpOutput& operator=(const UdpOutput&) = delete;
 
-    void emit(const telemetry::UdpConfig& cfg, const telemetry::FramePacket& frame) const {
+    int emit(const telemetry::UdpConfig& cfg, const telemetry::FramePacket& frame) const noexcept {
+        int error = 0;
         if (telemetry::sends_opentrack_binary(cfg.mode)) {
-            send_datagram(cfg.opentrack_port,
-                          reinterpret_cast<const char*>(frame.opentrack_pose.data()),
-                          6 * sizeof(double));
+            const int err = send_datagram(cfg.opentrack_port,
+                                          reinterpret_cast<const char*>(frame.opentrack_pose.data()),
+                                          6 * sizeof(double));
+            if (err != 0) error = err;
         }
         if (telemetry::sends_json_stream(cfg.mode)) {
             std::array<char, 512> json_buf{};
             const std::size_t n = telemetry::format_json_packet(frame, json_buf);
             if (n > 0) {
-                send_datagram(cfg.json_port, json_buf.data(), static_cast<int>(n));
+                const int err = send_datagram(cfg.json_port, json_buf.data(), static_cast<int>(n));
+                if (err != 0 && error == 0) error = err;
             }
         }
+        return error;
     }
 
 private:
-    void send_datagram(std::uint16_t port, const char* bytes, int length) const {
+    int send_datagram(std::uint16_t port, const char* bytes, int length) const noexcept {
         static_assert(std::endian::native == std::endian::little);
         static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
         sockaddr_in target{};
@@ -155,8 +159,10 @@ private:
         target.sin_port = htons(port);
         target.sin_addr.s_addr = loopback_;
         if (sendto(socket_, bytes, length, 0,
-                   reinterpret_cast<const sockaddr*>(&target), sizeof(target)) == SOCKET_ERROR)
-            system_error("Cannot send UDP telemetry packet", WSAGetLastError());
+                   reinterpret_cast<const sockaddr*>(&target), sizeof(target)) == SOCKET_ERROR) {
+            return WSAGetLastError();
+        }
+        return 0;
     }
 
     SOCKET socket_;
@@ -289,12 +295,14 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
     head_pose::PoseContinuity continuity;
     head_pose::NeutralHold neutral_hold;
     std::optional<head_pose::Reference> center;
+    std::optional<head_pose::Reference> preview_center;
     head_pose::YawDriftCompensator yaw_drift;
     auto previous_at = now;
     auto service_attempt_at = now;
     bool nudged_service = false;
     auto last_report = now;
     std::size_t last_packets = 0;
+    std::size_t consecutive_udp_errors = 0;
     bool was_holding_center = false;
     Update update{State::centering};
     update.service = probe.current();
@@ -307,21 +315,43 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
         }
         const auto packet = stream.receive(buffer, 200);
         if (airpods::update_battery(packet, update.battery)) report(update);
-        for (const auto& q : motion::decode(packet)) {
-            if (!probe.accept_frame(static_cast<std::uint8_t>(q.service))) continue;
+
+        // Advance continuity and calibration across all samples in a batched AAP packet,
+        // but emit only the freshest frame per packet over UDP so microsecond packet bursts
+        // never distort downstream OpenTrack Accela velocity derivatives.
+        const auto batch_now = Clock::now();
+        std::optional<motion::Rotation> latest_q;
+        SampleFeedback latest_feedback{};
+        for (const auto& candidate : motion::decode(packet)) {
+            if (!probe.accept_frame(static_cast<std::uint8_t>(candidate.service))) continue;
             update.service = probe.current();
-            now = Clock::now();
-            if (!continuity.accept(q, now)) continue;
+            if (!continuity.accept(candidate, batch_now)) continue;
+            const SampleFeedback fb = sample ? sample(candidate, batch_now) : SampleFeedback{};
+            if (fb.neutral_output) {
+                center.reset();
+                was_holding_center = false;
+                neutral_hold.reset();
+            }
+            latest_q = candidate;
+            latest_feedback = fb;
+        }
+
+        if (latest_q) {
+            const auto& q = *latest_q;
+            now = batch_now;
             if (!update.first_frame) update.first_frame = now;
             if (update.last_frame) update.longest_gap = std::max(update.longest_gap,
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - previous_at));
             update.last_frame = now;
             previous_at = now;
-            const bool neutral_output = sample && sample(q, now);
+
+            const bool neutral_output = latest_feedback.neutral_output;
             if (neutral_output) {
-                center.reset();
-                was_holding_center = false;
-                neutral_hold.reset();
+                if (latest_feedback.preview_neutral) {
+                    preview_center = head_pose::recenter(axes, *latest_feedback.preview_neutral);
+                } else if (!preview_center) {
+                    preview_center = head_pose::recenter(axes, q);
+                }
             }
             const bool hold_center = controls && controls->hold_center.load(std::memory_order_relaxed) && center.has_value();
             const bool recenter_tap = controls && controls->recenter.exchange(false, std::memory_order_relaxed) && center.has_value();
@@ -329,63 +359,80 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
             const bool recenter_event = recenter_tap || (hold_center && !was_holding_center);
             was_holding_center = hold_center;
             if (!neutral_output && !center && !neutral_hold.settled(q, now)) {
+                preview_center.reset();
                 if (update.state != State::centering) {
                     update.state = State::centering;
                     update.rate = 0;
                     report(update);
                 }
-                continue;
-            }
-            if (!neutral_output && (!center || recentering)) {
-                center = head_pose::recenter(axes, q);
-                yaw_drift.on_recenter();
-            }
-            const bool invert_roll = controls && controls->invert_roll.load(std::memory_order_relaxed);
-            update.pose = neutral_output || recentering ? std::array<double, 6>{} : head_pose::opentrack(*center, q);
-            if (!neutral_output && !recentering && (!controls || controls->compensate_yaw_drift.load(std::memory_order_relaxed))) {
-                update.pose[3] = yaw_drift.apply(q, update.pose[3], update.pose[4], update.pose[5], now);
-                update.yaw_drift_rate = yaw_drift.bias_rate_deg_s();
-            } else if (neutral_output) {
-                yaw_drift.on_recenter();
-            }
-            if (invert_roll) update.pose[5] = -update.pose[5];
-
-            ++update.packets;
-            const auto elapsed_ms = static_cast<std::uint64_t>(
-                std::max<long long>(0, std::chrono::duration_cast<std::chrono::milliseconds>(now - session_origin).count()));
-            const telemetry::UdpConfig udp_cfg = controls ? controls->current_udp() : telemetry::UdpConfig{};
-            const auto relative_quat = telemetry::sends_json_stream(udp_cfg.mode)
-                ? head_pose::rotation_from_opentrack(update.pose, q.service)
-                : motion::Rotation{q.service, 0, 0, 0, 1};
-            const telemetry::FramePacket frame{
-                update.packets,
-                elapsed_ms,
-                update.service,
-                update.pose,
-                relative_quat,
-                q,
-                update.battery,
-            };
-            udp.emit(udp_cfg, frame);
-
-            if (on_pose) {
-                if (!neutral_output) {
-                    on_pose(update.pose);
-                } else if (center) {
-                    auto live_pose = head_pose::opentrack(*center, q);
-                    if (invert_roll) live_pose[5] = -live_pose[5];
-                    on_pose(live_pose);
+            } else {
+                if (!neutral_output && (!center || recentering)) {
+                    center = head_pose::recenter(axes, q);
+                    yaw_drift.on_recenter();
                 }
-            }
-            if (recenter_event) {
-                ++update.recenters;
-                report(update);
-            }
-            if (update.state != State::tracking) {
-                update.state = State::tracking;
-                report(update);
-                last_report = now;
-                last_packets = update.packets;
+                if (!neutral_output) preview_center = center;
+
+                const bool invert_roll = controls && controls->invert_roll.load(std::memory_order_relaxed);
+                update.pose = neutral_output || recentering ? std::array<double, 6>{} : head_pose::opentrack(*center, q);
+                if (!neutral_output && !recentering && (!controls || controls->compensate_yaw_drift.load(std::memory_order_relaxed))) {
+                    update.pose[3] = yaw_drift.apply(q, update.pose[3], update.pose[4], update.pose[5], now);
+                    update.yaw_drift_rate = yaw_drift.bias_rate_deg_s();
+                } else if (neutral_output) {
+                    yaw_drift.on_recenter();
+                }
+                if (invert_roll) update.pose[5] = -update.pose[5];
+
+                ++update.packets;
+                const auto elapsed_ms = static_cast<std::uint64_t>(
+                    std::max<long long>(0, std::chrono::duration_cast<std::chrono::milliseconds>(now - session_origin).count()));
+                const telemetry::UdpConfig udp_cfg = controls ? controls->current_udp() : telemetry::UdpConfig{};
+                const auto relative_quat = telemetry::sends_json_stream(udp_cfg.mode)
+                    ? head_pose::rotation_from_opentrack(update.pose, q.service)
+                    : motion::Rotation{q.service, 0, 0, 0, 1};
+                const telemetry::FramePacket frame{
+                    update.packets,
+                    elapsed_ms,
+                    update.service,
+                    update.pose,
+                    relative_quat,
+                    q,
+                    update.battery,
+                };
+                const int send_err = udp.emit(udp_cfg, frame);
+                if (send_err == 0) {
+                    consecutive_udp_errors = 0;
+                    if (update.udp_error != 0) {
+                        update.udp_error = 0;
+                        report(update);
+                    }
+                } else {
+                    ++consecutive_udp_errors;
+                    const bool transient = send_err == WSAEWOULDBLOCK || send_err == WSAENOBUFS;
+                    if ((!transient || consecutive_udp_errors >= 8) && update.udp_error != send_err) {
+                        update.udp_error = send_err;
+                        report(update);
+                    }
+                }
+
+                if (on_pose) {
+                    if (!neutral_output) {
+                        on_pose(update.pose);
+                    } else if (preview_center) {
+                        auto live_pose = head_pose::opentrack(*preview_center, q);
+                        if (invert_roll) live_pose[5] = -live_pose[5];
+                        on_pose(live_pose);
+                    }
+                }
+                if (recenter_event) {
+                    ++update.recenters;
+                    report(update);
+                }
+                if (update.state != State::tracking) {
+                    update.state = State::tracking;
+                    report(update);
+                    last_report = now;
+                    last_packets = update.packets;
+                }
             }
         }
 

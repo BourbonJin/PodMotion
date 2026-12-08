@@ -21,7 +21,7 @@ RADIO_OUT ?= build
 LLVM_MINGW ?= build/driver-tools/llvm-mingw
 TRACKER := src/tracker.cpp src/tracker.hpp src/udp_telemetry.hpp src/motion.hpp src/sensor_service.hpp src/bluetooth_address.hpp src/aap_requests.hpp src/head_pose.hpp src/yaw_drift.hpp src/battery.hpp src/radio_pipe.hpp
 TRACKER_LIBS := -lbthprops -lws2_32 -ladvapi32
-RADIO_HEADERS := src/usbip.hpp src/aap_requests.hpp src/radio_aap.hpp src/radio_hci.hpp src/radio_link.hpp src/radio_pipe_server.hpp src/radio_pipe.hpp
+RADIO_HEADERS := src/usbip.hpp src/aap_requests.hpp src/sensor_service.hpp src/radio_aap.hpp src/radio_hci.hpp src/radio_link.hpp src/radio_pipe_server.hpp src/radio_pipe.hpp
 CLIENT_RESOURCE := build/client-resource.o
 
 .PHONY: all test sanitize tsan fuzz link-test fuzz-protocol radio radio-fixture radio-setup radio-manager release-binaries release installer
@@ -92,7 +92,7 @@ release:
 installer:
 	$(MAKE) release BUILD_INSTALLER=1
 
-$(RADIO_OUT)/PodMotionRadio.exe: src/radio.cpp src/adapter_quirks.hpp $(RADIO_HEADERS) | $(RADIO_OUT)
+$(RADIO_OUT)/PodMotionRadio.exe: src/radio.cpp src/adapter_quirks.hpp src/radio_trace.hpp $(RADIO_HEADERS) | $(RADIO_OUT)
 	"$(WIN_CXX)" $(FLAGS) -static -s -municode src/radio.cpp -lws2_32 -lwinusb -ladvapi32 -liphlpapi -o $@
 
 build/radio_fixture.exe: tests/radio_fixture.cpp $(TRACKER) $(RADIO_HEADERS) | build
@@ -107,7 +107,7 @@ $(RADIO_OUT)/PodMotionRadioSetup.exe: src/radio_setup.cpp src/adapter_quirks.hpp
 $(RADIO_OUT)/PodMotionRadioService.exe: src/radio_manager.cpp src/adapter_quirks.hpp src/backend_status.hpp src/radio_pipe.hpp build/service-resource.o | $(RADIO_OUT)
 	"$(WIN_CXX)" $(FLAGS) -static -s -municode src/radio_manager.cpp build/service-resource.o -lsetupapi -lcfgmgr32 -ladvapi32 -o $@
 
-build/radio_test$(HOST_EXE): tests/radio_test.cpp src/aap_requests.hpp src/motion.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp | build
+build/radio_test$(HOST_EXE): tests/radio_test.cpp src/adapter_quirks.hpp src/aap_requests.hpp src/motion.hpp src/sensor_service.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp src/radio_trace.hpp | build
 	"$(CXX)" $(FLAGS) $(CXXFLAGS) tests/radio_test.cpp -o $@
 
 build/motion_test$(HOST_EXE): tests/motion_test.cpp src/motion.hpp src/head_pose.hpp src/yaw_drift.hpp src/pitch_calibration.hpp src/battery.hpp src/bluetooth_address.hpp src/sensor_service.hpp src/udp_telemetry.hpp src/app_metadata.hpp src/backend_status.hpp src/client_config.hpp src/client_i18n.hpp | build
@@ -116,7 +116,7 @@ build/motion_test$(HOST_EXE): tests/motion_test.cpp src/motion.hpp src/head_pose
 build/link_test$(HOST_EXE): tests/link_test.cpp src/adapter_quirks.hpp src/aap_requests.hpp src/motion.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp src/radio_link.hpp | build
 	"$(CXX)" $(FLAGS) $(CXXFLAGS) -pthread $< -o $@
 
-build/radio_test_asan$(HOST_EXE): tests/radio_test.cpp src/aap_requests.hpp src/motion.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp | build
+build/radio_test_asan$(HOST_EXE): tests/radio_test.cpp src/adapter_quirks.hpp src/aap_requests.hpp src/motion.hpp src/sensor_service.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp src/radio_trace.hpp | build
 	"$(CXX)" $(SANITIZE_FLAGS) $(CXXFLAGS) tests/radio_test.cpp -o $@
 
 build/motion_test_asan$(HOST_EXE): tests/motion_test.cpp src/motion.hpp src/head_pose.hpp src/yaw_drift.hpp src/pitch_calibration.hpp src/battery.hpp src/bluetooth_address.hpp src/sensor_service.hpp src/udp_telemetry.hpp src/app_metadata.hpp src/backend_status.hpp src/client_config.hpp src/client_i18n.hpp | build
@@ -128,10 +128,10 @@ build/link_test_asan$(HOST_EXE): tests/link_test.cpp src/adapter_quirks.hpp src/
 build/link_test_tsan$(HOST_EXE): tests/link_test.cpp src/adapter_quirks.hpp src/aap_requests.hpp src/motion.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp src/radio_link.hpp | build
 	"$(CXX)" $(TSAN_FLAGS) $(CXXFLAGS) -pthread $< -o $@
 
-build/fuzz_test_asan$(HOST_EXE): tests/fuzz_test.cpp src/aap_requests.hpp src/motion.hpp src/battery.hpp src/head_pose.hpp src/udp_telemetry.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp | build
+build/fuzz_test_asan$(HOST_EXE): tests/fuzz_test.cpp src/aap_requests.hpp src/motion.hpp src/sensor_service.hpp src/battery.hpp src/head_pose.hpp src/udp_telemetry.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp | build
 	"$(CXX)" $(SANITIZE_FLAGS) $(CXXFLAGS) $< -o $@
 
-build/fuzz_protocol$(HOST_EXE): tests/fuzz_protocol.cpp src/aap_requests.hpp src/motion.hpp src/battery.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp | build
+build/fuzz_protocol$(HOST_EXE): tests/fuzz_protocol.cpp src/aap_requests.hpp src/motion.hpp src/sensor_service.hpp src/battery.hpp src/usbip.hpp src/radio_aap.hpp src/radio_hci.hpp | build
 	"$(CXX)" $(FLAGS) $(CXXFLAGS) -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all $< -o $@
 
 $(sort build dist $(RADIO_OUT) $(TRACKER_OUT)):

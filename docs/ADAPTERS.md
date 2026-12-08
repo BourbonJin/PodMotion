@@ -8,14 +8,19 @@
 
 | Category | Hardware Identifier | Transport Policy | Current Status |
 | --- | --- | --- | --- |
-| **MediaTek Composite Bluetooth** | `USB\VID_0489&PID_E111&MI_00` | `mediatek_composite` (synthesizes IAD descriptor, handles `0xC2`/`0x42` vendor control transfers, and intercepts `HCI 0xFC38` idle sleep disconnects) | **Verified** |
-| **Standard USB Classic HCI** | Intel `8087:*` (incl. AX200 / AX201 / AX210 / BE200 onboard USB BT), Realtek `0BDA:*`, MediaTek `0E8D:*`, and standard `Class E0 / SubClass 01 / Prot 01` interfaces | `standard_hci` (extracts Control, HCI Event Interrupt IN, and bidirectional Bulk ACL endpoints) | **Experimental** (auto-detected in `PodMotion-Setup-x64.exe` dropdown or via `-AdapterInstance`) |
+| **MediaTek Composite Bluetooth** | `USB\VID_0489&PID_E111&MI_00` | Composite export with interface association and MediaTek `0xFC38` sleep-command handling | **Verified** |
+| **Intel AX201 Bluetooth** | `USB\VID_8087&PID_0026` | Single-node `GUID_DEVINTERFACE_USB_DEVICE` discovery, Full-Speed USB/IP mapping, full SCO `Interface 1` (`Alt 0..6`) descriptor export, and Intel bootloader startup preservation | **Verified** |
+| **Other MediaTek Bluetooth** | `0489:*` or `0E8D:*` | Uses composite export when the descriptors match, or standard HCI when the controller exposes it | **Experimental** |
+| **Standard USB Classic HCI** | Other Intel `8087:*` (AX200/AX210/AX211/BE200), Realtek `0BDA:*`, CSR/Broadcom, and other USB controllers with `Class E0 / SubClass 01 / Prot 01` | Dual-GUID WinUSB discovery, Full/High-Speed wire mapping, HCI control/events/ACL, and full Bluetooth SCO `Interface 1` descriptor preservation (runtime kept idle at `Alt 0`) | **Experimental** |
+
+Setup records the original Bluetooth driver and restores it on rollback. For adapters using the Windows inbox `bth.inf`, recovery uses the compatible inbox driver section.
 
 ## 2. Supported AirPods & Beats Models
 
+- **AirPods 5 (`PID 0x2030`)**: **Verified**. Streams ~50 Hz 3-axis orientation quaternions over AAP `SensorDataWX` service `15` alongside stereo A2DP audio and battery notifications (end-to-end verified on Intel AX201 `8087:0026`).
 - **AirPods Pro 3 (`PID 0x2027`)**: **Verified**. Streams ~50 Hz 3-axis orientation quaternions over AAP `SensorDataWX` service `16` alongside left/right/case battery notifications and stereo A2DP audio.
-- **AirPods 4 (ANC, `A3057`)**: **Verified**. Streams over AAP `SensorDataWX` service `16`, hardware-verified at both `50.0 Hz` (`20,000 μs`) and **`99.5 Hz`** (`10,000 μs`, `9.9 ms` median interval, single-frame packets) in **100 Hz High Refresh** mode.
-- **Other Spatial-Audio AirPods / Beats** (AirPods Pro 1st / 2nd Gen, AirPods 3rd Gen / 4th Gen non-ANC, AirPods Max, Beats Fit Pro): **Experimental**. PodMotion includes automatic AAP service probing (`16 -> 14 -> 6`) and remembers the working service ID per headset MAC address.
+- **AirPods 4 (ANC, `A3057`)**: **Verified**. Streams over AAP `SensorDataWX` service `16`, hardware-verified at `50.0 Hz` (`20,000 μs`), `~66.7 Hz` (`60 Hz` balanced tier, `16,667 μs`), and **`99.5 Hz`** (`10,000 μs`, `9.9 ms` median interval) in **100 Hz** mode.
+- **Other Spatial-Audio AirPods / Beats** (AirPods Pro 1st / 2nd Gen, AirPods 3rd Gen / 4th Gen non-ANC, AirPods Max, Beats Fit Pro): **Experimental**. PodMotion includes automatic AAP service probing (`16 -> 15 -> 14 -> 6`) and remembers the working service ID per headset MAC address.
 - **Original AirPods (1st / 2nd Gen) & non-IMU earbuds**: Not supported (no onboard motion sensor hardware).
 
 For common questions about motherboard M.2 Bluetooth lanes, secondary USB dongles, and microphone routing, see the [FAQ](FAQ.md).

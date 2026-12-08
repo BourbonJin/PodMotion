@@ -163,6 +163,7 @@ struct Strings {
     const wchar_t* port_ot_changed_note;
     const wchar_t* mode_conflict_err;
     const wchar_t* mode_save_err;
+    const wchar_t* udp_send_blocked_note;
     const wchar_t* btn_copied_py;
     const wchar_t* btn_copy_py;
     const wchar_t* clipboard_err;
@@ -190,9 +191,10 @@ struct Strings {
     const wchar_t* hotkey_in_use_err;
     const wchar_t* hotkey_save_err;
     const wchar_t* hotkey_saved_note;
-    const wchar_t* pref_high_refresh;
-    const wchar_t* pref_high_refresh_on_desc;
-    const wchar_t* pref_high_refresh_off_desc;
+    const wchar_t* pref_sample_rate;
+    const wchar_t* pref_rate_50_desc;
+    const wchar_t* pref_rate_60_desc;
+    const wchar_t* pref_rate_100_desc;
     const wchar_t* pref_invert_roll;
     const wchar_t* pref_invert_roll_desc;
     const wchar_t* pref_chime;
@@ -248,7 +250,7 @@ inline constexpr Strings zh_cn_strings{
     L"后台服务正在切换状态", L"等待后台就绪后重新检测。",
     L"无法读取蓝牙设备列表", L"刷新设备。若问题持续，请复制脱敏诊断。",
 
-    L"缺少参考轴配置", L"未找到 sensor-axes.txt 默认校准文件",
+    L"校准文件已回退默认", L"sensor-axes.txt 格式异常，已启用内置参考轴；建议重新俯仰校准。",
     L"正在重连", L"传感器通道被其他进程占用，释放后自动恢复", L"重新佩戴耳机并平视前方即可自动恢复",
     L"耳机尚未发送姿态，正在重新打开采样通道。",
     L"已读取电量 · 等待姿态流", L"请将 AirPods 佩戴入耳并保持连接，收到姿态帧后将自动开始。",
@@ -288,6 +290,7 @@ inline constexpr Strings zh_cn_strings{
     L"二进制端口已更改，请重新写入 OpenTrack 配置。",
     L"两个端口相同，请先修改 JSON 端口，再选择双路。",
     L"保存输出协议失败，请检查配置目录后重试。",
+    L"本地 UDP 发送受阻，请检查防火墙或端口设置。",
     L"已复制脚本", L"复制 Python 示例",
     L"无法访问剪贴板，请重试。",
     L"无法打开浏览器，请重试。",
@@ -310,7 +313,7 @@ inline constexpr Strings zh_cn_strings{
     L"快捷键已被占用，请换一个组合。",
     L"保存失败，请检查配置目录后重试。",
     L"回中快捷键已保存。",
-    L"100 Hz 高刷新率", L"实时 100 Hz · 部分型号可能保持 50 Hz", L"默认 50 Hz · 开启后切换为 100 Hz",
+    L"采样率", L"默认稳态档 · 20 ms", L"均衡高刷 (~67 Hz)", L"极限档 · 音频同传易攒包",
     L"侧倾轴反向", L"反转左右倾角的输出方向",
     L"回中提示音", L"回中时播放提示音",
     L"窗口与系统",
@@ -360,7 +363,7 @@ inline constexpr Strings en_us_strings{
     L"Backend Changing State", L"Wait a moment for the service transition to finish, then recheck.",
     L"Cannot Enumerate Bluetooth Devices", L"Click Refresh, or copy redacted diagnostics if this persists.",
 
-    L"Missing Axis Calibration", L"Default sensor-axes.txt file was not found.",
+    L"Using Default Calibration", L"sensor-axes.txt could not be parsed; run Calibrate Pitch to re-save.",
     L"Reconnecting", L"Sensor channel is busy in another process; retrying automatically.", L"Put the headset back on and look ahead to resume automatically.",
     L"No pose data yet. Reopening the headset sensor channel.",
     L"Battery Read — Waiting for Pose", L"Place both AirPods in your ears; tracking will start automatically.",
@@ -400,6 +403,7 @@ inline constexpr Strings en_us_strings{
     L"Binary port updated. Click Write Profile to sync OpenTrack.",
     L"Both ports match. Change the JSON port before enabling Dual mode.",
     L"Could not save output mode. Check config folder permissions.",
+    L"Local UDP send blocked; check firewall or port settings.",
     L"Copied", L"Python Example",
     L"Clipboard unavailable. Please try again.",
     L"Could not launch browser.",
@@ -422,7 +426,7 @@ inline constexpr Strings en_us_strings{
     L"Shortcut is already in use by another app.",
     L"Could not save shortcut. Check config folder permissions.",
     L"Recenter shortcut saved.",
-    L"100 Hz High Refresh", L"Live 100 Hz · Some models cap at 50 Hz", L"Default 50 Hz · Enable for 100 Hz",
+    L"Sample Rate", L"Default steady · 20 ms", L"Balanced (~67 Hz)", L"Max · May batch w/ audio",
     L"Invert Roll Axis", L"Reverse left/right head tilt output",
     L"Recenter Chime", L"Play a subtle tone on recenter",
     L"Window & System",

@@ -1,5 +1,7 @@
 #include "../src/aap_requests.hpp"
+#include "../src/adapter_quirks.hpp"
 #include "../src/radio_hci.hpp"
+#include "../src/radio_trace.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -11,9 +13,85 @@ void check(bool passed, const char* message) {
         std::exit(1);
     }
 }
+
+void check_usb_trace() {
+    using adapter::Vendor;
+    usbip::Urb control{};
+    control.length = 9;
+    control.setup = {0x21,0,0,0,1,0,9,0};
+    const usbip::Buffer outgoing{0x05,0xfc,6,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
+    check(radio::format_control_trace(control, 9, 0, 0, outgoing) ==
+              "CTRL OUT 21/00 val=0 idx=1 req=9 act=9 st=0 w32=0 op=0xfc05 len=6",
+          "control log shows only the HCI command header, even with address bytes in the request");
+    control.setup[0] = 0x20;
+    check(radio::format_control_trace(control, 2, -5, 31, usbip::Bytes(outgoing).first(2)) ==
+              "CTRL OUT 20/00 val=0 idx=1 req=9 act=2 st=-5 w32=31",
+          "an incomplete HCI command header supplies no opcode or parameter length");
+    control.setup = {0x80,6,3,3,9,4,9,0};
+    control.read = true;
+    check(radio::format_control_trace(control, 9, 0, 0, outgoing) ==
+              "CTRL IN 80/06 val=303 idx=409 req=9 act=9 st=0 w32=0",
+          "descriptor replies expose setup fields but no serial or response payload");
+
+    const usbip::Buffer address_complete{0x0e,10,1,0x09,0x10,0,0xaa,0xbb,0xcc,0xdd,0xee,0xff};
+    check(radio::format_pipe_trace(0x81, 12, 0, 0, address_complete, Vendor::intel) ==
+              "PIPE ep=0x81 act=12 st=0 w32=0 evt=0x0e op=0x1009 rc=0x00",
+          "Command Complete reports its opcode and status without the address");
+    const usbip::Buffer command_status{0x0f,4,0x0c,1,0x03,0x0c};
+    check(radio::format_pipe_trace(0x81, 6, 0, 0, command_status, Vendor::intel) ==
+              "PIPE ep=0x81 act=6 st=0 w32=0 evt=0x0f op=0x0c03 rc=0x0c",
+          "Command Status reads its different opcode and status offsets");
+    check(radio::format_pipe_trace(0x81, 2, 0, 0, command_status, Vendor::intel) ==
+              "PIPE ep=0x81 act=2 st=0 w32=0 evt=0x0f",
+          "a short completion ignores bytes beyond its actual length");
+    const usbip::Buffer credit_and_status{0x0e,3,1,0,0,0x0f,4,0,1,3,0x0c};
+    check(radio::format_pipe_trace(0x81, 11, 0, 0, credit_and_status, Vendor::intel) ==
+              "PIPE ep=0x81 act=11 st=0 w32=0 evt=0x0e",
+          "the next HCI event does not supply the first event's return status");
+
+    const usbip::Buffer intel_complete{0x0e,5,1,0x05,0xfc,0,0xab};
+    check(radio::format_pipe_trace(0x81, 7, 0, 0, intel_complete, Vendor::intel) ==
+              "PIPE ep=0x81 act=7 st=0 w32=0 evt=0x0e op=0xfc05 rc=0x00" &&
+          radio::format_pipe_trace(0x81, 7, 0, 0, intel_complete, Vendor::other) ==
+              "PIPE ep=0x81 act=7 st=0 w32=0 evt=0x0e op=0xfc05",
+          "vendor-specific return data is decoded only for a known status layout");
+    const usbip::Buffer vendor_event{0xff,3,0x06,0xab,0xcd};
+    check(radio::format_pipe_trace(0x81, 5, 0, 0, vendor_event, Vendor::intel) ==
+              "PIPE ep=0x81 act=5 st=0 w32=0 evt=0xff sub=0x06" &&
+          radio::format_pipe_trace(0x81, 5, 0, 0, vendor_event, Vendor::other) ==
+              "PIPE ep=0x81 act=5 st=0 w32=0 evt=0xff",
+          "the Intel subevent is logged without its firmware response payload");
+    check(radio::format_pipe_trace(0x02, 5, 0, 0, {}, Vendor::intel) == "PIPE ep=0x02 act=5 st=0 w32=0",
+          "bulk completions have only transfer status metadata");
+}
 }  // namespace
 
 int main() {
+    check_usb_trace();
+    check(adapter::winusb_interface_ready(false, true, false, 0, L"WinUSB.INF", L"WinUsb"),
+          "accept a started physical WinUSB device regardless of property casing");
+    check(!adapter::winusb_interface_ready(true, true, false, 0, L"winusb.inf", L"WINUSB"),
+          "reject a WinUSB device under a USB/IP controller");
+    check(!adapter::winusb_interface_ready(false, false, false, 0, L"winusb.inf", L"WINUSB") &&
+          !adapter::winusb_interface_ready(false, true, true, 0, L"winusb.inf", L"WINUSB") &&
+          !adapter::winusb_interface_ready(false, true, false, 10, L"winusb.inf", L"WINUSB"),
+          "require a started PnP node with no restart or problem code");
+    check(!adapter::winusb_interface_ready(false, true, false, 0, L"bth.inf", L"WINUSB") &&
+          !adapter::winusb_interface_ready(false, true, false, 0, L"winusb.inf", L"BTHUSB") &&
+          !adapter::winusb_interface_ready(false, true, false, 0, L"winusb.inf", L""),
+          "require both the WinUSB INF and the WinUSB function service");
+    check(!adapter::startup_port_reset_due(adapter::Vendor::intel, 0) &&
+          !adapter::startup_port_reset_due(adapter::Vendor::intel, 1) &&
+          adapter::startup_port_reset_due(adapter::Vendor::intel, 2) &&
+          !adapter::startup_port_reset_due(adapter::Vendor::mediatek, 0) &&
+          adapter::startup_port_reset_due(adapter::Vendor::mediatek, 1),
+          "retry Intel enumeration before allowing the startup port reset");
+
+    constexpr std::array<std::uint32_t, 5> expected_speeds{2, 2, 2, 3, 3};
+    for (usbip::Byte speed = 0; speed < expected_speeds.size(); ++speed)
+        check(usbip::wire_speed_from_winusb(speed) == expected_speeds[speed],
+              "map WinUSB speed to full or high speed for the virtual Bluetooth device");
+
     usbip::Buffer iso_header(usbip::urb_header_size);
     iso_header[3] = 1;
     iso_header[15] = 1;
@@ -40,15 +118,112 @@ int main() {
           "export only the three standard HCI endpoints of the composite controller");
     check(!usbip::classic_hci_configuration(composite, 0x85, 0x82, 0x02),
           "reject a controller whose selected endpoints are missing");
+    auto extended_endpoint = composite;
+    extended_endpoint[18] = 9;
+    extended_endpoint.insert(extended_endpoint.begin() + 25, {1, 0x82});
+    extended_endpoint[2] += 2;
+    check(classic && usbip::classic_hci_configuration(extended_endpoint, 0x81, 0x82, 0x02) == classic,
+          "normalize a nine-byte endpoint descriptor to the standard seven-byte export");
+    auto classic_sco = composite;
+    classic_sco.resize(48);
+    classic_sco[44] = 0xe0;
+    classic_sco[45] = 1;
+    classic_sco[46] = 1;
+    classic_sco.insert(classic_sco.end(), {
+        9,4,1,1,2,0xe0,1,1,0, 9,5,0x83,1,16,0,1,0,0, 6,0x30,0,0,16,0, 7,5,0x03,1,16,0,1,
+        9,4,1,2,2,0xe0,1,1,0, 7,5,0x83,1,24,0,1, 7,5,0x03,1,24,0,1});
+    classic_sco[2] = static_cast<usbip::Byte>(classic_sco.size());
+    classic_sco[7] |= 0x20;
+    auto expected_sco = *classic;
+    expected_sco[4] = 2;
+    expected_sco.insert(expected_sco.end(), {
+        9,4,1,0,0,0xe0,1,1,0,
+        9,4,1,1,2,0xe0,1,1,0, 7,5,0x83,1,16,0,1, 7,5,0x03,1,16,0,1,
+        9,4,1,2,2,0xe0,1,1,0, 7,5,0x83,1,24,0,1, 7,5,0x03,1,24,0,1});
+    expected_sco[2] = static_cast<usbip::Byte>(expected_sco.size());
+    const auto with_sco = usbip::classic_hci_configuration(classic_sco, 0x81, 0x82, 0x02, true);
+    check(with_sco == expected_sco, "export all SCO settings with USB 2.0 endpoints and remote wakeup cleared");
+    auto classic_with_dfu = classic_sco;
+    classic_with_dfu[4] = 3;
+    classic_with_dfu.insert(classic_with_dfu.end(), {9,4,2,0,0,0xfe,1,1,0});
+    classic_with_dfu[2] = static_cast<usbip::Byte>(classic_with_dfu.size());
+    check(usbip::classic_hci_configuration(classic_with_dfu, 0x81, 0x82, 0x02, true) == expected_sco,
+          "keep the entire SCO interface and omit DFU in a three-interface configuration");
+    check(usbip::classic_hci_configuration(composite, 0x81, 0x82, 0x02, true) == classic,
+          "omit an unrelated second interface even when SCO export is requested");
+    check(usbip::classic_hci_configuration(classic_sco, 0x81, 0x82, 0x02) == classic,
+          "keep the one-interface export when SCO is not requested");
+    constexpr std::size_t first_active_sco = 48;
+    auto wrong_count = classic_sco;
+    wrong_count[first_active_sco + 4] = 3;
+    check(!usbip::classic_hci_configuration(wrong_count, 0x81, 0x82, 0x02, true),
+          "reject a SCO alternate with too few isochronous endpoints even if the next alternate has endpoints");
+    wrong_count[first_active_sco + 4] = 1;
+    check(!usbip::classic_hci_configuration(wrong_count, 0x81, 0x82, 0x02, true),
+          "reject a SCO alternate with more isochronous endpoints than it declares");
+    auto wrong_endpoint_type = classic_sco;
+    wrong_endpoint_type[first_active_sco + 9 + 3] = 2;
+    check(!usbip::classic_hci_configuration(wrong_endpoint_type, 0x81, 0x82, 0x02, true),
+          "reject a bulk endpoint in an advertised SCO alternate");
+
+    // Intel AX201 (8087:0026) 200-byte configuration: Interface 1 Alt 0 declares 2 zero-bandwidth iso endpoints.
+    usbip::Buffer ax201_config = *classic;
+    ax201_config[4] = 2;
+    ax201_config[7] |= 0x20;
+    const std::array<std::uint8_t, 7> ax201_pkt{0, 9, 17, 25, 33, 49, 63};
+    for (std::uint8_t alt = 0; alt < ax201_pkt.size(); ++alt) {
+        ax201_config.insert(ax201_config.end(), {
+            9, 4, 1, alt, 2, 0xe0, 1, 1, 0,
+            7, 5, 0x83, 1, ax201_pkt[alt], 0, 1,
+            7, 5, 0x03, 1, ax201_pkt[alt], 0, 1});
+    }
+    ax201_config[2] = static_cast<usbip::Byte>(ax201_config.size());
+    ax201_config[3] = static_cast<usbip::Byte>(ax201_config.size() >> 8);
+    auto expected_ax201 = ax201_config;
+    expected_ax201[7] &= ~0x20;
+    const auto ax201_exported = usbip::classic_hci_configuration(ax201_config, 0x81, 0x82, 0x02, true);
+    check(ax201_config.size() == 200 && ax201_exported == expected_ax201,
+          "preserve the full 200-byte Intel AX201 SCO table including Alt 0 zero-bandwidth iso endpoints");
+    auto bad_alt0_bulk = ax201_config;
+    bad_alt0_bulk[39 + 9 + 3] = 2;
+    check(!usbip::classic_hci_configuration(bad_alt0_bulk, 0x81, 0x82, 0x02, true),
+          "reject non-isochronous endpoints declared under SCO Alt 0");
+
+    const std::array<usbip::Byte, 18> multi_config_device{18,1,0,2,0xe0,1,1,64,0x87,0x80,0x26,0,0,1,0,0,0,2};
+    const auto sco_device = usbip::from_descriptors(multi_config_device, *with_sco, usbip::wire_speed_from_winusb(1));
+    check(sco_device && sco_device->interfaces.size() == 2 && sco_device->interfaces[1].number == 1,
+          "report two interfaces consistently in the USB/IP device identity");
+    constexpr auto speed_offset = usbip::operation_size + 256 + usbip::bus_id_size + 8;
+    const auto import_reply = usbip::device_reply(usbip::request_import, &*sco_device);
+    check(usbip::get32(import_reply, speed_offset) == 2, "advertise the full-speed radio as full speed in OP_REP_IMPORT");
+    if (classic) {
+        const auto parsed = usbip::from_descriptors(multi_config_device, *classic, 2);
+        check(parsed && parsed->configuration_count == 2, "parse a physical device with multiple configurations");
+        auto invalid_device = multi_config_device;
+        invalid_device[17] = 0;
+        check(!usbip::from_descriptors(invalid_device, *classic, 2), "reject a zero configuration count");
+    }
     usbip::Buffer mediatek(composite.begin(), composite.begin() + 39);
     mediatek[2] = 57;
     mediatek[4] = 3;
     mediatek[7] = 0xe0;
     mediatek.insert(mediatek.end(), {9,4,1,0,0,0xe0,1,1,0, 9,4,2,0,0,0xe0,1,1,0});
     const auto associated = usbip::mediatek_configuration(mediatek);
-    check(associated && associated->size() == 65 && (*associated)[2] == 65 && (*associated)[7] == 0xc0 &&
-              (*associated)[10] == 11 && (*associated)[12] == 3,
-          "export the MediaTek interfaces together without advertising remote wakeup");
+    const usbip::Buffer expected_mediatek{
+        9,2,65,0,3,1,0,0xc0,50, 8,11,0,3,0xe0,1,1,0,
+        9,4,0,0,3,0xe0,1,1,0, 7,5,0x81,3,16,0,1, 7,5,0x82,2,0,2,0, 7,5,0x02,2,0,2,0,
+        9,4,1,0,0,0xe0,1,1,0, 9,4,2,0,0,0xe0,1,1,0
+    };
+    check(associated == expected_mediatek, "keep the established 0489:E111 export byte for byte");
+    auto native_association = expected_mediatek;
+    native_association[7] |= 0x20;
+    native_association[16] = 5;
+    auto expected_native = native_association;
+    expected_native[7] &= ~0x20;
+    check(usbip::mediatek_configuration(native_association) == expected_native,
+          "preserve the native MediaTek association and clear the remote wake bit");
+    native_association[12] = 2;
+    check(!usbip::mediatek_configuration(native_association), "reject an association that omits a MediaTek interface");
     check(usbip::mediatek_control(std::array<std::uint8_t, 8>{0xc2,1,2,0x70,0x10,0x86,4,0}) ==
               usbip::MediatekControl::register_read &&
           usbip::mediatek_control(std::array<std::uint8_t, 8>{0x42,2,2,0x70,0x10,0x86,4,0}) ==
@@ -59,6 +234,44 @@ int main() {
     const std::array<std::uint8_t, 13> buffer_size{0x0e,11,1,5,0x10,0,0xfd,3,0,8,0,0,0};
     const std::array<std::uint8_t, 13> connected{3,11,0,0x27,0,0xff,0xee,0xdd,0xcc,0xbb,0xaa,1,1};
     const std::array<std::uint8_t, 7> completion{0x13,5,1,0x27,0,1,0};
+
+    {
+        radio::HciMux startup;
+        const radio::Buffer secure_send{0x09,0xfc,4,0,0x11,0x22,0x33};
+        radio::observe_windows_acl_transfer(startup, secure_send);
+        auto padded = secure_send;
+        padded.push_back(0);
+        radio::observe_windows_acl_transfer(startup, padded);  // Also exercise an ACL-sized transfer.
+        for (const auto& event : {radio::Buffer{0x0e,4,1,0x09,0xfc,0}, radio::Buffer{0xff,3,0x06,0,0}}) {
+            const radio::Buffer header(event.begin(), event.begin() + 2);
+            check(radio::route_controller_transfer(startup, header, false) == header &&
+                  radio::route_controller_transfer(startup, event, false) == event,
+                  "pass Intel firmware events and two-byte fragments unchanged on bulk IN");
+        }
+        check(startup.open(0xaabbccddeeff) == -11 && !startup.next_to_controller(),
+              "firmware traffic leaves the ACL mux waiting for normal HCI startup");
+
+        auto intel_connected = connected;
+        auto intel_completion = completion;
+        // Use the handle a mistaken ACL decoder would take from opcode 0xFC09.
+        intel_connected[3] = intel_completion[3] = 0x09;
+        intel_connected[4] = intel_completion[4] = 0x0c;
+        const auto sizing = radio::route_controller_transfer(startup, buffer_size, true);
+        check(sizing.size() == buffer_size.size() && radio::little16(sizing, 9) == 6,
+              "reserve two ACL credits during normal Intel HCI startup");
+        check(radio::route_controller_transfer(startup, intel_connected, true) ==
+                  radio::Buffer(intel_connected.begin(), intel_connected.end()) &&
+              startup.open(0xaabbccddeeff) == 0 && startup.next_to_controller() &&
+              radio::route_controller_transfer(startup, intel_completion, true).empty(),
+              "Secure Send does not account for a Windows ACL write before the private completion");
+
+        startup.windows_command(std::array<std::uint8_t, 3>{0x03,0x0c,0});
+        const radio::Buffer reset_complete{0x0e,4,1,0x03,0x0c,0};
+        check(radio::route_controller_transfer(startup, reset_complete, true) == reset_complete &&
+              !startup.active() && startup.open(0xaabbccddeeff) == -11 && !startup.next_to_controller(),
+              "the Windows HCI Reset clears mux state and forwards the completion event");
+    }
+
     radio::HciMux mux;
     check(mux.open(0xaabbccddeeff) == -11, "wait for the controller buffer inquiry during automatic startup");
     const auto forwarded_size = mux.controller_event(buffer_size);
@@ -148,7 +361,11 @@ int main() {
           "allow 100 Hz service 14 start request");
     check(aap::allowed_request(motion::service_request(6, 0, 2), &starts_stream) && !starts_stream,
           "allow stop request with zero interval");
-    check(!aap::allowed_request(motion::service_request(15, 20'000, 1)), "reject unknown sensor service ID");
+    check(aap::allowed_request(motion::service_request(20, 20'000, 1), &starts_stream) && starts_stream,
+          "allow SensorDataWX service probe IDs within 1..31");
+    check(!aap::allowed_request(motion::service_request(0, 20'000, 1)) &&
+          !aap::allowed_request(motion::service_request(32, 20'000, 1)),
+          "reject out-of-range sensor service IDs");
     check(!aap::allowed_request(motion::service_request(16, 5'000, 1)), "reject excessively fast sensor interval");
     check(!aap::allowed_request(motion::service_request(16, 200'000, 1)), "reject excessively slow sensor interval");
     const std::array<std::uint8_t, 12> arbitrary_anc{4, 0, 4, 0, 0x09, 0, 0x0d, 0x02, 0, 0, 0, 0};

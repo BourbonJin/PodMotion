@@ -7,10 +7,10 @@
 #include <usb.h>
 
 #include <algorithm>
-#include <atomic>
 #include <condition_variable>
 #include <cwchar>
 #include <deque>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -22,6 +22,7 @@
 #include "usbip.hpp"
 #include "adapter_quirks.hpp"
 #include "radio_pipe_server.hpp"
+#include "radio_trace.hpp"
 
 namespace {
 using usbip::Buffer;
@@ -168,31 +169,45 @@ public:
                 }
             }
             if (!event_in_ || !acl_in_ || !acl_out_) throw std::runtime_error("Bluetooth event and ACL endpoints were not present");
-            if (device_descriptor_.size() != 18) throw std::runtime_error("Invalid Bluetooth USB device descriptor");
-            const auto policy = adapter::policy({usbip::little16(device_descriptor_, 8), usbip::little16(device_descriptor_, 10)});
-            mediatek_ = policy.transport == adapter::Transport::mediatek_composite;
-            mediatek_vendor_ = policy.vendor == adapter::Vendor::mediatek;
-            if (!mediatek_ && !adapter::is_classic_hci(iface.bInterfaceClass, iface.bInterfaceSubClass, iface.bInterfaceProtocol))
-                throw std::runtime_error("The selected WinUSB interface does not advertise Classic Bluetooth HCI");
-            const auto exported = mediatek_ ? usbip::mediatek_configuration(configuration_) :
-                usbip::classic_hci_configuration(configuration_, event_in_, acl_in_, acl_out_);
+            if (device_descriptor_.size() != 18 || !device_descriptor_[17])
+                throw std::runtime_error("Invalid Bluetooth USB device descriptor");
+            const auto physical_bcd = usbip::little16(device_descriptor_, 2);
+            const auto physical_pkt0 = device_descriptor_[7];
+            const auto physical_config_size = configuration_.size();
+            const auto vendor = adapter::vendor({usbip::little16(device_descriptor_, 8), usbip::little16(device_descriptor_, 10)});
+            mediatek_vendor_ = vendor == adapter::Vendor::mediatek;
+            auto exported = mediatek_vendor_ ? usbip::mediatek_configuration(configuration_) : std::nullopt;
+            mediatek_ = exported.has_value();
+            if (!exported) {
+                if (!adapter::is_classic_hci(iface.bInterfaceClass, iface.bInterfaceSubClass, iface.bInterfaceProtocol))
+                    throw std::runtime_error("The selected WinUSB interface does not advertise Classic Bluetooth HCI");
+                exported = usbip::classic_hci_configuration(configuration_, event_in_, acl_in_, acl_out_, true);
+            }
             if (!exported) throw std::runtime_error("Expected a standard Classic Bluetooth USB HCI interface");
-            configuration_ = *exported;
+            configuration_ = std::move(*exported);
             device_descriptor_[2] = 0;
             device_descriptor_[3] = 2;
+            device_descriptor_[17] = 1;  // Only configuration index 0 is exported.
             if (!mediatek_) {
                 device_descriptor_[4] = 0xe0;
                 device_descriptor_[5] = 1;
                 device_descriptor_[6] = 1;
             }
-            const auto device = usbip::from_descriptors(device_descriptor_, configuration_, speed);
+            const auto device = usbip::from_descriptors(device_descriptor_, configuration_, usbip::wire_speed_from_winusb(speed));
             if (!device) throw std::runtime_error("Invalid exported Bluetooth USB descriptors");
             identity_ = *device;
             UCHAR auto_suspend = 0;
             WinUsb_SetPowerPolicy(usb_, AUTO_SUSPEND, sizeof(auto_suspend), &auto_suspend);
             synthetic_ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!synthetic_ready_) fail("Create synthetic HCI event handle", GetLastError());
-            reset_controller_state();
+            reset_controller_state(vendor);
+            std::ostringstream summary;
+            summary << "WinUSB radio: usb=" << std::hex << std::setfill('0') << std::setw(4) << identity_.vendor
+                    << ':' << std::setw(4) << identity_.product << " bcd=0x" << std::setw(4) << physical_bcd << std::dec
+                    << " pkt0=" << unsigned(physical_pkt0) << " speed=" << unsigned(speed) << "->" << identity_.speed
+                    << " cfg=" << physical_config_size << "->" << configuration_.size()
+                    << " ifaces=" << identity_.interfaces.size();
+            std::cerr << summary.str() << '\n' << std::flush;
         } catch (...) {
             close();
             throw;
@@ -228,7 +243,7 @@ public:
     Result transfer(const usbip::Urb& urb, Buffer& data, std::stop_token stop) override {
         using usbip::little16;
         const auto pipe = static_cast<std::uint8_t>(urb.endpoint | (urb.read ? 0x80 : 0));
-        if (!urb.endpoint && !urb.read && (urb.setup[0] == 0x20 || urb.setup[0] == 0x21) && !urb.setup[1]) {
+        if (radio::is_usb_hci_command(urb)) {
             ensure_pipe_started();
             if (mediatek_vendor_ && data.size() == 4 && data[0] == 0x38 && data[1] == 0xfc && data[2] == 0x01 && data[3] == 0x01) {
                 // MediaTek's vendor HCI 0xFC38(0x01) puts the physical USB PHY into selective suspend,
@@ -243,7 +258,7 @@ public:
             link_.windows_command(data);
         } else if (pipe == acl_out_) {
             const std::lock_guard lock(acl_writes_);
-            observe_windows_acl(data);
+            radio::observe_windows_acl_transfer(link_, data);
             auto result = physical_transfer(urb, data, stop);
             if (result.status) link_.reset();
             return result;
@@ -263,7 +278,7 @@ public:
                     continue;
                 }
                 if (result.status || result.data.empty()) return result;
-                auto visible = route_input(result.data, pipe == event_in_);
+                auto visible = radio::route_controller_transfer(link_, result.data, pipe == event_in_);
                 if (!visible.empty()) return {0, static_cast<std::uint32_t>(visible.size()), std::move(visible)};
             }
             return {stopped, 0, {}};
@@ -271,34 +286,6 @@ public:
         return physical_transfer(urb, data, stop);
     }
 private:
-    void observe_windows_acl(Bytes frames) {
-        while (frames.size() >= 4) {
-            const auto size = std::size_t(usbip::little16(frames, 2)) + 4;
-            if (size > frames.size()) return;
-            link_.windows_acl(frames.first(size));
-            frames = frames.subspan(size);
-        }
-    }
-
-    Buffer route_input(Bytes data, bool events) {
-        const auto header = events ? 2u : 4u;
-        const auto frame_size = [&](Bytes frame) {
-            return header + (events ? std::size_t(frame[1]) : std::size_t(usbip::little16(frame, 2)));
-        };
-        for (auto frames = data; !frames.empty();) {
-            if (frames.size() < header || frame_size(frames) > frames.size()) return Buffer(data.begin(), data.end());
-            frames = frames.subspan(frame_size(frames));
-        }
-        Buffer visible;
-        for (auto frames = data; !frames.empty();) {
-            const auto frame = frames.first(frame_size(frames));
-            const auto reply = events ? link_.controller_event(frame) : link_.controller_acl(frame);
-            if (reply) visible.insert(visible.end(), reply->begin(), reply->end());
-            frames = frames.subspan(frame.size());
-        }
-        return visible;
-    }
-
     void send_injected(std::stop_token stop) noexcept {
         try {
             while (!stop.stop_requested()) {
@@ -322,7 +309,7 @@ private:
         } catch (const std::exception&) { link_.reset(); }
     }
 
-    void reset_controller_state() noexcept {
+    void reset_controller_state(adapter::Vendor vendor) noexcept {
         // Clear stalled pipes, data-toggle state, and residual HCI/ACL packets
         // when reusing a WinUSB-bound adapter across hot updates or reconnects.
         for (const UCHAR ep : {event_in_, acl_in_, acl_out_}) {
@@ -331,6 +318,9 @@ private:
             WinUsb_ResetPipe(usb_, ep);
             if (ep & 0x80) WinUsb_FlushPipe(usb_, ep);
         }
+        // Leave the Intel bootloader's HCI startup sequence to the Windows Bluetooth driver.
+        if (vendor == adapter::Vendor::intel) return;
+
         ULONG timeout = 120;
         WinUsb_SetPipePolicy(usb_, event_in_, PIPE_TRANSFER_TIMEOUT, sizeof(timeout), &timeout);
         WinUsb_SetPipePolicy(usb_, acl_in_, PIPE_TRANSFER_TIMEOUT, sizeof(timeout), &timeout);
@@ -509,15 +499,25 @@ private:
 // incoming events, ACL reads and ACL writes can still progress concurrently.
 class Session {
 public:
-    Session(SOCKET socket, Device& device) : socket_(socket), device_(device), trace_(trace_enabled()) {}
+    Session(SOCKET socket, Device& device) : socket_(socket), device_(device), trace_(trace_enabled()),
+        vendor_(adapter::vendor({device.identity().vendor, device.identity().product})) {}
     ~Session() {
         shutdown(socket_, SD_BOTH);
+        bool ended_during_startup;
         {
             const std::lock_guard lock(mutex_);
+            ended_during_startup = in_startup();
             closed_ = true;
             for (const auto& [sequence, job] : pending_) job->stop.request_stop();
         }
         changed_.notify_all();
+        for (auto& worker : workers_) {
+            if (worker.joinable()) worker.join();
+        }
+        if (ended_during_startup && !startup_trace_.empty()) {
+            for (const auto& line : startup_trace_) std::cerr << "  " << line << '\n';
+            std::cerr << std::flush;
+        }
     }
 
     void run() {
@@ -582,11 +582,18 @@ public:
         }
     }
 private:
+    static constexpr std::size_t startup_trace_capacity = 16;
+    static constexpr unsigned startup_data_transfers = 32;
+
     struct Job {
         usbip::Urb urb;
         Buffer data;
         std::stop_source stop;
     };
+
+    bool in_startup() const {
+        return successful_data_transfers_ < startup_data_transfers || GetTickCount64() - started_at_ < 45'000;
+    }
 
     void drain(std::size_t lane) {
         auto& queue = lanes_[lane];
@@ -603,66 +610,63 @@ private:
             Result result;
             try { result = device_.transfer(job->urb, job->data, job->stop.get_token()); }
             catch (const std::exception&) { result = {io_failed, 0, {}}; }
+            const std::lock_guard lock(mutex_);
+            const auto& urb = job->urb;
+            const bool startup = in_startup();
+            const bool trace_control = trace_ && urb.endpoint == 0;
+            if (startup || trace_control) {
+                const auto endpoint = static_cast<std::uint8_t>(urb.endpoint | (urb.read ? 0x80 : 0));
+                const auto event = urb.read && urb.endpoint == device_.event_endpoint() ? Bytes(result.data) : Bytes{};
+                auto line = urb.endpoint == 0
+                    ? radio::format_control_trace(urb, result.bytes, result.status, result.win32_error,
+                                                  urb.read ? Bytes{} : Bytes(job->data))
+                    : radio::format_pipe_trace(endpoint, result.bytes, result.status, result.win32_error, event, vendor_);
+                if (trace_control) std::cerr << line << '\n' << std::flush;
+                if (startup) {
+                    if (startup_trace_.size() == startup_trace_capacity) startup_trace_.pop_front();
+                    startup_trace_.push_back(std::move(line));
+                }
+            }
             if (result.status == device_gone) {
                 shutdown(socket_, SD_BOTH);
                 return;
             }
-            if (job->urb.endpoint == 0) {
-                const auto& setup = job->urb.setup;
-                std::ostringstream line;
-                line << "CTRL seq=" << job->urb.sequence << (job->urb.read ? " IN " : " OUT ")
-                     << std::hex << unsigned(setup[0]) << '/' << unsigned(setup[1])
-                     << " val=" << usbip::little16(setup, 2) << " idx=" << usbip::little16(setup, 4) << std::dec
-                     << " req=" << job->urb.length << " act=" << result.bytes << " st=" << result.status
-                     << " w32=" << result.win32_error;
-                if (!job->urb.read && !job->data.empty()) {
-                    line << " data=" << std::hex;
-                    for (std::size_t i = 0; i < std::min<std::size_t>(job->data.size(), 8); ++i)
-                        line << (i ? " " : "") << unsigned(job->data[i]);
-                    line << std::dec;
-                }
-                if (trace_) std::cerr << line.str() << '\n' << std::flush;
-                const std::lock_guard lock(mutex_);
-                if (recent_ctrl_.size() >= 25) recent_ctrl_.pop_front();
-                recent_ctrl_.push_back(line.str());
-            }
-            if (result.status != 0 && result.status != stopped && error_logs_ < 15) {
+            if (!startup && result.status != 0 && result.status != stopped && error_logs_ < 15) {
                 ++error_logs_;
-                if (!dumped_ctrl_.exchange(true)) {
-                    const std::lock_guard lock(mutex_);
-                    for (const auto& entry : recent_ctrl_) std::cerr << "  " << entry << '\n';
-                }
-                const auto& setup = job->urb.setup;
+                const auto& setup = urb.setup;
                 std::ostringstream line;
-                line << "URB ep=" << job->urb.endpoint << (job->urb.read ? " IN" : " OUT")
-                     << " seq=" << job->urb.sequence;
-                if (job->urb.endpoint == 0) {
+                line << "URB ep=" << urb.endpoint << (urb.read ? " IN" : " OUT") << " seq=" << urb.sequence;
+                if (urb.endpoint == 0) {
                     line << " setup=" << std::hex << unsigned(setup[0]) << '/' << unsigned(setup[1])
                          << " val=" << usbip::little16(setup, 2) << " idx=" << usbip::little16(setup, 4) << std::dec;
                 }
-                line << " req=" << job->urb.length << " actual=" << result.bytes << " status=" << result.status
+                line << " req=" << urb.length << " actual=" << result.bytes << " status=" << result.status
                      << " win32=" << result.win32_error << '\n';
                 std::cerr << line.str() << std::flush;
             }
-            const std::lock_guard lock(mutex_);
-            const auto current = pending_.find(job->urb.sequence);
+            const auto current = pending_.find(urb.sequence);
             if (closed_ || current == pending_.end() || current->second != job) continue;
             pending_.erase(current);
-            try { write_all(socket_, usbip::urb_reply(job->urb, result.status, result.bytes, result.data)); }
+            try {
+                write_all(socket_, usbip::urb_reply(urb, result.status, result.bytes, result.data));
+                if (urb.endpoint != 0 && result.status == 0 && successful_data_transfers_ < startup_data_transfers)
+                    ++successful_data_transfers_;
+            }
             catch (const std::exception&) { shutdown(socket_, SD_BOTH); return; }
         }
     }
 
     SOCKET socket_;
     Device& device_;
-    bool trace_;
-    std::atomic_uint error_logs_{0};
-    std::atomic_bool dumped_ctrl_{false};
+    const bool trace_;
+    const adapter::Vendor vendor_;
+    const ULONGLONG started_at_ = GetTickCount64();
     std::mutex mutex_;
     std::condition_variable changed_;
     bool closed_ = false;
+    unsigned successful_data_transfers_ = 0, error_logs_ = 0;
     std::unordered_map<std::uint32_t, std::shared_ptr<Job>> pending_;
-    std::deque<std::string> recent_ctrl_;
+    std::deque<std::string> startup_trace_;
     std::array<std::deque<std::shared_ptr<Job>>, 4> lanes_;
     std::array<std::jthread, 4> workers_;
 };

@@ -278,7 +278,10 @@ bool resolve_english_ui(client_config::UiLanguage lang) {
 client_config::ClientSettings load_settings(const std::filesystem::path& settings_ini) {
     client_config::ClientSettings result;
     result.invert_roll = GetPrivateProfileIntW(L"tracking", L"invert-roll", 1, settings_ini.c_str()) != 0;
-    result.high_refresh_100hz = GetPrivateProfileIntW(L"tracking", L"high-refresh-100hz", 0, settings_ini.c_str()) != 0;
+    const bool legacy_100hz = GetPrivateProfileIntW(L"tracking", L"high-refresh-100hz", 0, settings_ini.c_str()) != 0;
+    const UINT rate_hz = GetPrivateProfileIntW(L"tracking", L"sample-rate-hz", 0, settings_ini.c_str());
+    result.sample_rate = client_config::parse_sample_rate_tier(rate_hz, legacy_100hz);
+    result.high_refresh_100hz = (result.sample_rate == client_config::SampleRateTier::hz_100);
     result.auto_track = GetPrivateProfileIntW(L"startup", L"auto-track", 1, settings_ini.c_str()) != 0;
     if (const auto parsed = bluetooth::parse_address(read_ini_string(settings_ini, L"tracking", L"device"))) {
         result.saved_device = *parsed;
@@ -354,9 +357,19 @@ bool save_invert_roll(const std::filesystem::path& settings_ini, bool invert) {
     return atomic_update_ini(settings_ini, L"tracking", kv);
 }
 
-bool save_high_refresh_100hz(const std::filesystem::path& settings_ini, bool enabled) {
-    const KeyValue kv[]{{L"high-refresh-100hz", enabled ? L"1" : L"0"}};
+bool save_sample_rate_tier(const std::filesystem::path& settings_ini, client_config::SampleRateTier tier) {
+    const auto normalized = client_config::parse_sample_rate_tier(static_cast<std::uint32_t>(tier));
+    const KeyValue kv[]{
+        {L"sample-rate-hz", std::to_wstring(static_cast<unsigned>(normalized))},
+        {L"high-refresh-100hz", normalized == client_config::SampleRateTier::hz_100 ? L"1" : L"0"},
+    };
     return atomic_update_ini(settings_ini, L"tracking", kv);
+}
+
+bool save_high_refresh_100hz(const std::filesystem::path& settings_ini, bool enabled) {
+    return save_sample_rate_tier(settings_ini,
+                                 enabled ? client_config::SampleRateTier::hz_100
+                                         : client_config::SampleRateTier::hz_50);
 }
 
 bool save_device_address(const std::filesystem::path& settings_ini, std::uint64_t address) {

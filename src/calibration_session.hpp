@@ -70,6 +70,10 @@ public:
           english_(english),
           publish_(std::move(publish)) {}
 
+    std::optional<motion::Rotation> locked_neutral() const {
+        return started_ ? tracker_.neutral_mean() : std::nullopt;
+    }
+
     void interrupt() {
         using namespace std::chrono_literals;
         const bool en = english_.load(std::memory_order_relaxed);
@@ -137,7 +141,7 @@ public:
             publish_({prefix + std::to_wstring(phase_ + 1) + L"/" +
                           std::to_wstring(pitch_calibration::QuickTracker::total_steps),
                       en ? prompts_en[phase_] : prompts_zh[phase_],
-                      *started_, now + pitch_calibration::QuickTracker::step_timeout, phase_,
+                      *started_, step_res.deadline, phase_,
                       pitch_calibration::QuickTracker::total_steps, step_res.progress, holding, true});
         }
         return true;

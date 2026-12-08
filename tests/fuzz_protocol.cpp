@@ -13,7 +13,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     (void)aap::allowed_request(bytes, &starts_stream);
     (void)usbip::operation(bytes);
     (void)usbip::parse_urb(bytes);
-    (void)usbip::classic_hci_configuration(bytes, 0x81, 0x82, 0x02);
+    (void)usbip::classic_hci_configuration(bytes, 0x81, 0x82, 0x02, true);
     (void)usbip::mediatek_configuration(bytes);
     (void)usbip::mediatek_control(bytes);
     if (size >= 18) (void)usbip::from_descriptors(bytes.first(18), bytes.subspan(18), 2);

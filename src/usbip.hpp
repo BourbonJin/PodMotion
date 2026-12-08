@@ -24,6 +24,12 @@ inline constexpr std::uint32_t max_transfer = 64 * 1024;
 inline constexpr std::uint32_t max_iso_packets = 256;
 inline constexpr std::size_t iso_descriptor_size = 16;
 
+// WinUSB groups low and full speed together. The HCI bulk pipes require at
+// least full speed, and the virtual device advertises USB 2.0 descriptors.
+constexpr std::uint32_t wire_speed_from_winusb(Byte speed) {
+    return speed >= 3 ? 3u : 2u;
+}
+
 inline std::uint16_t get16(Bytes b, std::size_t offset) {
     return static_cast<std::uint16_t>((b[offset] << 8) | b[offset + 1]);
 }
@@ -70,7 +76,7 @@ inline std::optional<Device> from_descriptors(Bytes descriptor, Bytes config, st
     Device result{"/podmotion/1-1", "1-1", 1, 1, speed, little16(descriptor, 8),
         little16(descriptor, 10), little16(descriptor, 12), descriptor[4], descriptor[5],
         descriptor[6], config[5], descriptor[17], {}};
-    if (result.configuration_count != 1 || !result.configuration) return std::nullopt;
+    if (!result.configuration_count || !result.configuration) return std::nullopt;
 
     std::array<bool, 256> seen{};
     for (auto entry = config.subspan(config_length); !entry.empty();) {
@@ -89,37 +95,86 @@ inline std::optional<Device> from_descriptors(Bytes descriptor, Bytes config, st
     return result;
 }
 
-// Export the standard control, interrupt and ACL transports of a Classic HCI
-// interface. Extra vendor functions and SCO interfaces need separate backends.
-inline std::optional<Buffer> classic_hci_configuration(Bytes config, Byte event_in, Byte acl_in, Byte acl_out) {
+// Export the SCO bandwidth table for driver enumeration. The relay keeps SCO at Alt 0.
+inline std::optional<Buffer> classic_hci_configuration(Bytes config, Byte event_in, Byte acl_in, Byte acl_out,
+                                                       bool preserve_sco = false) {
     if (config.size() < 9 || config[0] != 9 || config[1] != 2 || little16(config, 2) != config.size()) return std::nullopt;
     Buffer result(config.begin(), config.begin() + 9);
-    bool selected = false;
-    unsigned endpoints = 0;
+    const bool look_for_sco = preserve_sco && config[4] >= 2;
+    bool selected = false, found_hci = false, has_sco_alt0 = false, sco_in_alt0 = false;
+    Buffer sco_alt0, sco_alternates;
+    std::array<bool, 256> seen_sco_alternates{};
+    std::optional<unsigned> remaining_sco_endpoints;
+    bool malformed_sco = false;
+    std::array<bool, 3> endpoints{};
+    const auto append_endpoint = [](Buffer& config_out, Bytes descriptor) {
+        config_out.push_back(7);
+        config_out.insert(config_out.end(), descriptor.begin() + 1, descriptor.begin() + 7);
+    };
     for (auto rest = config.subspan(9); !rest.empty();) {
         if (rest.size() < 2 || rest[0] < 2 || rest[0] > rest.size()) return std::nullopt;
         const auto descriptor = rest.first(rest[0]);
         rest = rest.subspan(descriptor.size());
         if (descriptor[1] == 4) {
-            if (selected) break;
+            if (selected && !look_for_sco) break;
             if (descriptor.size() != 9) return std::nullopt;
-            selected = descriptor[2] == 0 && descriptor[3] == 0 && descriptor[5] == 0xe0 &&
-                       descriptor[6] == 1 && descriptor[7] == 1;
-            if (selected) result.insert(result.end(), descriptor.begin(), descriptor.end());
+            malformed_sco |= remaining_sco_endpoints.value_or(0) != 0;
+            remaining_sco_endpoints.reset();
+            sco_in_alt0 = false;
+            const auto alternate = descriptor[3];
+            const bool classic = descriptor[5] == 0xe0 && descriptor[6] == 1 && descriptor[7] == 1;
+            selected = descriptor[2] == 0 && alternate == 0 && classic;
+            if (selected) {
+                if (found_hci) return std::nullopt;
+                found_hci = true;
+                result.insert(result.end(), descriptor.begin(), descriptor.end());
+            } else if (look_for_sco && descriptor[2] == 1 && classic) {
+                if (alternate == 0) {
+                    // Bluetooth Core Spec Vol 4 Part B Table 2.1 allows Alt 0 with 0 endpoints
+                    // or 2 zero-bandwidth isochronous endpoints (used by Intel AX201 8087:0026).
+                    if (descriptor[4] != 0 && descriptor[4] != 2) continue;
+                    if (has_sco_alt0) return std::nullopt;
+                    has_sco_alt0 = true;
+                    sco_in_alt0 = true;
+                    sco_alt0.insert(sco_alt0.end(), descriptor.begin(), descriptor.end());
+                } else {
+                    malformed_sco |= seen_sco_alternates[alternate];
+                    seen_sco_alternates[alternate] = true;
+                    sco_alternates.insert(sco_alternates.end(), descriptor.begin(), descriptor.end());
+                }
+                remaining_sco_endpoints = descriptor[4];
+            }
         } else if (selected && descriptor[1] == 5) {
-            if (descriptor.size() != 7) return std::nullopt;
+            if (descriptor.size() < 7) return std::nullopt;
             const auto address = descriptor[2];
             const auto type = descriptor[3] & 3;
-            if ((address == event_in && type == 3) || ((address == acl_in || address == acl_out) && type == 2)) {
-                result.insert(result.end(), descriptor.begin(), descriptor.end());
-                ++endpoints;
+            const auto index = address == event_in && type == 3 ? 0u :
+                               address == acl_in && type == 2 ? 1u :
+                               address == acl_out && type == 2 ? 2u : 3u;
+            if (index < endpoints.size()) {
+                if (endpoints[index]) return std::nullopt;
+                append_endpoint(result, descriptor);
+                endpoints[index] = true;
             }
+        } else if (remaining_sco_endpoints && descriptor[1] == 5) {
+            if (descriptor.size() < 7 || (descriptor[3] & 3) != 1 || *remaining_sco_endpoints == 0) {
+                malformed_sco = true;
+                continue;
+            }
+            append_endpoint(sco_in_alt0 ? sco_alt0 : sco_alternates, descriptor);
+            --*remaining_sco_endpoints;
         }
     }
-    if (endpoints != 3) return std::nullopt;
+    if (!endpoints[0] || !endpoints[1] || !endpoints[2]) return std::nullopt;
+    if (has_sco_alt0) {
+        if (malformed_sco || remaining_sco_endpoints.value_or(0) != 0) return std::nullopt;
+        result.insert(result.end(), sco_alt0.begin(), sco_alt0.end());
+        result.insert(result.end(), sco_alternates.begin(), sco_alternates.end());
+    }
     result[2] = static_cast<Byte>(result.size());
-    result[3] = 0;
-    result[4] = 1;
+    result[3] = static_cast<Byte>(result.size() >> 8);
+    result[4] = has_sco_alt0 ? 2 : 1;
+    result[7] &= ~0x20;  // The virtual USB link does not propagate remote wakeup.
     result[13] = 3;
     return result;
 }
@@ -128,12 +183,21 @@ inline std::optional<Buffer> mediatek_configuration(Bytes config) {
     if (config.size() < 9 || config[0] != 9 || config[1] != 2 || little16(config, 2) != config.size() || config[4] != 3)
         return std::nullopt;
     std::array<bool, 3> interfaces{};
+    bool has_association = false, saw_interface = false;
     for (auto rest = config.subspan(9); !rest.empty();) {
-        if (rest.size() < 2 || rest[0] < 2 || rest[0] > rest.size() || rest[1] == 11) return std::nullopt;
-        if (rest[1] == 4) {
+        if (rest.size() < 2 || rest[0] < 2 || rest[0] > rest.size()) return std::nullopt;
+        if (rest[1] == 11) {
+            if (has_association || saw_interface || rest[0] != 8 || rest[2] != 0 || rest[3] != interfaces.size())
+                return std::nullopt;
+            has_association = true;
+        } else if (rest[1] == 4) {
             if (rest[0] != 9 || rest[2] >= interfaces.size() || rest[5] != 0xe0 || rest[6] != 1 || rest[7] != 1)
                 return std::nullopt;
-            if (rest[3] == 0) interfaces[rest[2]] = true;
+            saw_interface = true;
+            if (rest[3] == 0) {
+                if (interfaces[rest[2]]) return std::nullopt;
+                interfaces[rest[2]] = true;
+            }
         }
         rest = rest.subspan(rest[0]);
     }
@@ -142,7 +206,7 @@ inline std::optional<Buffer> mediatek_configuration(Bytes config) {
     // Windows tries to create a separate Bluetooth radio from each interface.
     const std::array<Byte, 8> association{8, 11, 0, 3, 0xe0, 1, 1, 0};
     Buffer exported(config.begin(), config.begin() + 9);
-    exported.insert(exported.end(), association.begin(), association.end());
+    if (!has_association) exported.insert(exported.end(), association.begin(), association.end());
     exported.insert(exported.end(), config.begin() + 9, config.end());
     if (exported.size() > 65535) return std::nullopt;
     exported[2] = static_cast<Byte>(exported.size());

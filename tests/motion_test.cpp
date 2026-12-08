@@ -1,4 +1,5 @@
 #include "../src/app_metadata.hpp"
+#include "../src/aap_requests.hpp"
 #include "../src/backend_status.hpp"
 #include "../src/battery.hpp"
 #include "../src/bluetooth_address.hpp"
@@ -40,6 +41,24 @@ std::vector<std::uint8_t> packet(std::uint8_t service, int x_q15, int y_q15 = 0)
 }  // namespace
 
 int main() {
+    {
+        const auto base = packet(16, 1024);
+        const auto expected = motion::decode(base);
+        auto extended = base;
+        extended.insert(extended.end(), {0xde, 0xad, 0xbe, 0xef});
+        for (const auto offset : {10, 13, 17}) extended[offset] += 4;
+        const auto decoded = motion::decode(extended);
+        check(expected.size() == 1 && decoded.size() == 1 &&
+              decoded.front().x == expected.front().x && decoded.front().w == expected.front().w,
+              "ignore trailing SensorDataWX firmware extension bytes");
+        auto report = std::vector<std::uint8_t>{8, 16, 0x1a, 0x80, 1};
+        report.insert(report.end(), base.begin() + 18, base.end());
+        report.resize(5 + 128);
+        check(motion::decode_report(report).has_value(), "accept the maximum extended pose report length");
+        report[3] = 0x81;
+        report.push_back(0);
+        check(!motion::decode_report(report), "reject an oversized pose report");
+    }
     const auto config = motion::service_request(16, 40'000, 0x73);
     const std::array<std::uint8_t, 27> documented_request{
         4,0,4,0,0x17,0,0,0,0x10,0,15,0,8,0x73,0x42,11,8,16,0x10,2,0x1a,5,1,0x40,0x9c,0,0
@@ -262,15 +281,21 @@ int main() {
         pitch_calibration::QuickTracker qt;
         auto t = pitch_calibration::QuickTracker::Clock::now();
         qt.start(t);
+        const auto step0_expected_deadline = t + pitch_calibration::QuickTracker::step_timeout;
         pitch_calibration::QuickTracker::StepResult res{};
-        // Step 0: neutral hold (~0.9 s at 50 Hz)
+        // Step 0: neutral hold (~0.9 s at 50 Hz) — deadline must remain fixed rather than sliding forward
         for (int i = 0; i < 46; ++i) {
             res = qt.update(neutral, t);
+            if (res.step == 0) {
+                check(res.deadline == step0_expected_deadline,
+                      "step 0 countdown deadline stays anchored to step start time");
+            }
             t += 20ms;
             if (res.step == 1) break;
         }
-        check(res.step == 1 && res.status == pitch_calibration::QuickTracker::Status::waiting,
-              "quick calibration auto-advances from neutral hold to pitch-up");
+        check(res.step == 1 && res.status == pitch_calibration::QuickTracker::Status::waiting &&
+                  qt.neutral_mean().has_value() && res.deadline > step0_expected_deadline,
+              "quick calibration locks neutral_mean and resets deadline when advancing to step 1");
         // Step 1: pitch up 20 deg and hold (~0.8 s)
         const auto up_pose = rotate_about(nod_direction, 20);
         for (int i = 0; i < 45; ++i) {
@@ -380,11 +405,17 @@ int main() {
     check(probe.poll_fallback(t0 + std::chrono::seconds(3)) == motion::ServiceProbe::FallbackAction::none,
           "do not switch service before 4 seconds");
     check(probe.poll_fallback(t0 + std::chrono::seconds(4)) == motion::ServiceProbe::FallbackAction::switch_service &&
-          probe.current() == 14, "fallback from service 16 to 14 after 4 seconds");
+          probe.current() == 15, "fallback from service 16 to 15 (AirPods 5) after 4 seconds");
     check(probe.poll_fallback(t0 + std::chrono::seconds(8)) == motion::ServiceProbe::FallbackAction::switch_service &&
-          probe.current() == 6, "fallback from service 14 to 6 after 8 seconds");
-    check(probe.poll_fallback(t0 + std::chrono::seconds(12)) == motion::ServiceProbe::FallbackAction::exhausted,
-          "report exhaustion after all three candidate services time out");
+          probe.current() == 14, "fallback from service 15 to 14 after 8 seconds");
+    check(probe.poll_fallback(t0 + std::chrono::seconds(12)) == motion::ServiceProbe::FallbackAction::switch_service &&
+          probe.current() == 6, "fallback from service 14 to 6 after 12 seconds");
+    check(probe.poll_fallback(t0 + std::chrono::seconds(16)) == motion::ServiceProbe::FallbackAction::exhausted,
+          "report exhaustion after all four candidate services time out");
+
+    motion::ServiceProbe airpods5_probe(15, t0);
+    check(airpods5_probe.current() == 15 && airpods5_probe.accept_frame(15) && airpods5_probe.locked(),
+          "cached AirPods 5 service 15 is tried first and locks cleanly");
 
     motion::ServiceProbe cached_probe(14, t0);
     check(cached_probe.current() == 14, "cached service 14 is tried first");
@@ -507,7 +538,26 @@ int main() {
         }
         check(std::abs(comp.bias_rate_deg_s() - bias_before) < 1e-9,
               "deliberate slow head panning is ignored by stationary bias estimator");
+
+        // 7) Stationary estimation survives 40 ms Bluetooth A2DP stall intervals without false motion resets.
+        head_pose::YawDriftCompensator jitter_comp;
+        for (int i = 0; i <= 400; ++i) {
+            const double t = i * 0.04;
+            const double raw_yaw = true_bias_deg_s * t + (i % 2 == 0 ? 0.18 : -0.18);  // 0.36 deg step over 40 ms
+            const auto q = rotate_about({0, 0, -1}, raw_yaw);
+            (void)jitter_comp.apply(q, raw_yaw, 0.0, 0.0, start + std::chrono::milliseconds(i * 40));
+        }
+        check(jitter_comp.has_estimate() && std::abs(jitter_comp.bias_rate_deg_s() - true_bias_deg_s) < 0.02,
+              "arrival-scaled jump threshold preserves bias estimation across 40 ms Bluetooth packet gaps");
     }
+
+    check(client_config::sample_rate_interval_us(client_config::SampleRateTier::hz_50) == 20'000u &&
+          client_config::sample_rate_interval_us(client_config::SampleRateTier::hz_60) == 16'667u &&
+          client_config::sample_rate_interval_us(client_config::SampleRateTier::hz_100) == 10'000u &&
+          client_config::parse_sample_rate_tier(60, false) == client_config::SampleRateTier::hz_60 &&
+          client_config::parse_sample_rate_tier(0, true) == client_config::SampleRateTier::hz_100 &&
+          aap::allowed_request(motion::service_request(16, 16'667u, 3)),
+          "60 Hz (~67 Hz hardware tier) maps to 16,667 us and passes AAP relay allowlist");
 
     // Universal UDP JSON telemetry formatting, port validation, URL sanitization, and privacy redaction checks.
     {
@@ -584,16 +634,79 @@ int main() {
         diag_in.redacted_address_hint = 0xAABBCC112233ULL;
         diag_in.raw_device_name = L"JinSecretAirPods";
         diag_in.active_service = 16;
-        diag_in.fps = 50.1;
+        diag_in.fps = 66.8;
         diag_in.longest_gap_ms = 29;
-        const auto diag_text = app_meta::build_redacted_diagnostics(diag_in);
-        check(diag_text.find(L"AABBCC") == std::wstring::npos &&
+        diag_in.target_rate_hz = 60;
+        diag_in.udp_error = 10013;
+        diag_in.udp = {telemetry::OutputMode::dual_stream, 4242, 4243};
+        std::istringstream service_log(
+            "WinUSB PnP: usb=8087:0026 status=0x180200A prob=10 winusb_if=missing usb_dev_if=present\r\n"
+            "Virtual Bluetooth enumeration timed out; children=[port=0 sub=(0x1806400/p10 port=1 usb=8087:0026 svc=BTHUSB)]\r\n"
+            "USB\\VID_8087&PID_0026&MI_00\\SyntheticUsbNode and AABBCCDDEEFF\r\n"
+            "USB#VID_8087&PID_0026#SyntheticUsbPath#{00000000-0000-0000-0000-000000000000}\r\n"
+            "Address AA:BB:CC:DD:EE:FF / AA-BB-CC-DD-EE-FF\r\n"
+            "CTRL seq=3 OUT 42/2 idx=0 st=-5 data=aa bb cc dd ee ff\r\n"
+            "CTRL OUT 21/00 op=0xfc05 len=6 data=aa bb cc dd ee ff\r\n"
+            "Error in C:\\Users\\Synthetic User\\private.txt\r\n"
+            "Partial line waiting to finish");
+        const auto diag_text = app_meta::build_redacted_diagnostics(diag_in, &service_log);
+        const bool ascii_only = std::all_of(diag_text.begin(), diag_text.end(),
+                                            [](wchar_t ch) { return ch < 0x80; });
+        check(ascii_only &&
+              diag_text.find(L"AABBCC") == std::wstring::npos &&
               diag_text.find(L"112233") == std::wstring::npos &&
               diag_text.find(L"JinSecretAirPods") == std::wstring::npos &&
               diag_text.find(L"MAC=XX:XX:XX:XX:XX:XX") != std::wstring::npos &&
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.1") != std::wstring::npos,
-              "diagnostic summary strips PII while exposing backend rollback phase and stage");
+              diag_text.find(L"target=60 Hz") != std::wstring::npos &&
+              diag_text.find(L"[sendto_err=10013]") != std::wstring::npos &&
+              diag_text.find(L"PodMotion v0.3.2") != std::wstring::npos,
+              "diagnostic summary is pure English ASCII, strips PII, and exposes target rate and UDP error");
+        check(diag_text.find(L"ServiceLogTail:") != std::wstring::npos &&
+              diag_text.find(L"usb=8087:0026 status=0x180200A prob=10") != std::wstring::npos &&
+              diag_text.find(L"winusb_if=missing usb_dev_if=present") != std::wstring::npos &&
+              diag_text.find(L"0x1806400/p10 port=1 usb=8087:0026 svc=BTHUSB") != std::wstring::npos &&
+              diag_text.find(L"USB\\VID_8087&PID_0026&MI_00\\<redacted>") != std::wstring::npos &&
+              diag_text.find(L"USB#VID_8087&PID_0026#<redacted>") != std::wstring::npos &&
+              diag_text.find(L"Address XX:XX:XX:XX:XX:XX / XX:XX:XX:XX:XX:XX") != std::wstring::npos &&
+              diag_text.find(L"CTRL seq=3 OUT 42/2 idx=0 st=-5 data=<redacted>") != std::wstring::npos &&
+              diag_text.find(L"CTRL OUT 21/00 op=0xfc05 len=6 data=<redacted>") != std::wstring::npos &&
+              diag_text.find(L"aa bb cc dd ee ff") == std::wstring::npos &&
+              diag_text.find(L"Synthetic") == std::wstring::npos &&
+              diag_text.find(L"Partial line") == std::wstring::npos,
+              "recent service diagnostics keep hardware and failure data and strip private fields");
+        std::string log_lines = std::string(9000, 'a') + "\nold\n\n";
+        for (int i = 0; i < 36; ++i) log_lines += "recent\n";
+        std::istringstream long_log(log_lines);
+        const auto tail = app_meta::redacted_service_log_tail(long_log);
+        check(tail.size() == 32 * std::string_view("recent\r\n").size() &&
+              tail.find("old") == std::string::npos, "service diagnostics keep only the last 32 nonempty lines");
+        std::istringstream wide_log(std::string(1790, 'x') + "\n" + std::string(1790, 'y') + "\n");
+        check(app_meta::redacted_service_log_tail(wide_log).size() == 3584, "service diagnostics allow 3584 clipboard bytes");
+        std::istringstream over_budget(std::string(1791, 'x') + "\n" + std::string(1790, 'y') + "\n");
+        check(app_meta::redacted_service_log_tail(over_budget) == std::string(1790, 'y') + "\r\n",
+              "service diagnostics omit the oldest whole line when the byte limit would be exceeded");
+
+        std::string last_attempt =
+            "Virtual Bluetooth enumeration timed out; usbip2_ude(status=0x180200b,prob=0) "
+                "children=[port=0 status=0x180200a prob=0 sub=(0x1806400/p10 port=1 usb=8087:0026 svc=BTHUSB)]\n"
+            "Relay output: WinUSB radio: usb=8087:0026 bcd=0x0201 pkt0=64 speed=1->2 cfg=177->177 ifaces=2\n"
+            "USB/IP 127.0.0.1:12345 bus ID 1-1\n"
+            "USB/IP import response sent at boot uptime 100000 ms\n"
+            "First USB/IP transfer received, endpoint 0, request 6 at boot uptime 100003 ms\n";
+        for (int i = 0; i < 8; ++i) {
+            last_attempt += "  CTRL OUT 21/00 val=0 idx=0 req=9 act=9 st=0 w32=0 op=0xfc05 len=6\n"
+                            "  PIPE ep=0x81 act=12 st=0 w32=0 evt=0x0e op=0xfc05 rc=0x00\n";
+        }
+        last_attempt += "The USB/IP Bluetooth adapter did not enumerate or no longer responds\n"
+                        "Bluetooth takeover failed three times. Rolling back to OEM Bluetooth.\n"
+                        "Restored the original Windows Bluetooth driver\n";
+        std::istringstream attempt_log(last_attempt);
+        const auto attempt_tail = app_meta::redacted_service_log_tail(attempt_log);
+        check(std::count(attempt_tail.begin(), attempt_tail.end(), '\n') == std::count(last_attempt.begin(), last_attempt.end(), '\n') &&
+              attempt_tail.find("bcd=0x0201 pkt0=64 speed=1->2 cfg=177->177 ifaces=2") != std::string::npos &&
+              attempt_tail.find("usb=8087:0026 svc=BTHUSB") != std::string::npos,
+              "copied diagnostics include the descriptor, all 16 startup transfers, and the PnP failure from one attempt");
 
         // Backend runtime status contract (PM-002, PM-005, PM-007)
         const backend_status::RuntimeSnapshot snap_in{
@@ -632,6 +745,10 @@ int main() {
                   1, 0, false, false, true, false, false, std::nullopt
               }) == UiBackendStatus::rolled_back,
               "stopped service with rollback.flag reports rolled_back");
+        check(backend_status::resolve_ui_status(ObservedBackend{
+                  1, 0, false, false, true, true, false, std::nullopt
+              }) == UiBackendStatus::rolled_back,
+              "stopped service after rollback ignores an obsolete WinUSB reboot marker");
         check(backend_status::resolve_ui_status(ObservedBackend{
                   1, 0, false, false, true, false, true, std::nullopt
               }) == UiBackendStatus::oem_reboot_required,

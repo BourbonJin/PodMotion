@@ -60,15 +60,25 @@ public:
             const auto now = std::chrono::steady_clock::now();
             if (!was_streaming) next = now;
             if (streaming_ && now >= next) {
-                auto payload = radio::Buffer(std::begin(motion::sensor_header), std::end(motion::sensor_header));
-                payload.insert(payload.end(), {64,0,0x3a,62,8,target_service_,0x1a,58});
-                payload.resize(76, 0);
-                payload[18] = 1;
-                payload[27] = 3;
                 const auto value = static_cast<std::uint16_t>(
                     sequence_ < 60 ? 3000 : (simulate_gap_ ? 9000 : 3000 + ((sequence_ - 60) % 50) * 155));
-                payload[38] = static_cast<std::uint8_t>(value);
-                payload[39] = static_cast<std::uint8_t>(value >> 8);
+                const auto append_report = [&](radio::Buffer& out, std::uint16_t x_q15) {
+                    const std::size_t base = out.size();
+                    out.insert(out.end(), {0x3a, 62, 8, target_service_, 0x1a, 58});
+                    out.resize(base + 64, 0);
+                    out[base + 6] = 1;
+                    out[base + 15] = 3;
+                    out[base + 26] = static_cast<std::uint8_t>(x_q15);
+                    out[base + 27] = static_cast<std::uint8_t>(x_q15 >> 8);
+                };
+                auto payload = radio::Buffer(std::begin(motion::sensor_header), std::end(motion::sensor_header));
+                const bool batched_pair = simulate_gap_ && sequence_ >= 70 && sequence_ < 76;
+                payload.insert(payload.end(), {static_cast<std::uint8_t>(batched_pair ? 128 : 64), 0});
+                if (batched_pair) {
+                    // Prepend a stale sub-frame inside the same AAP packet; tracker::bridge must emit only the latest.
+                    append_report(payload, static_cast<std::uint16_t>(value - 600));
+                }
+                append_report(payload, value);
                 send(radio::l2cap(client_cid_, payload));
                 ++sequence_;
                 next = simulate_gap_ && sequence_ == 85 ? now + 1250ms : next + 20ms;
@@ -284,8 +294,9 @@ void check_telemetry_fixture() {
         throw std::runtime_error("Could not set up the isolated fixture pipe");
     const Winsock winsock;
     check_telemetry({16});
-    check_telemetry({16, 14});
-    check_telemetry({16, 14, 6});
+    check_telemetry({16, 15});
+    check_telemetry({16, 15, 14});
+    check_telemetry({16, 15, 14, 6});
     check_telemetry({16}, true);
     std::cout << "Silent first channel reopening, service fallback, dual UDP, live port changes and clean AAP shutdown passed\n";
 }
@@ -295,7 +306,7 @@ int main(int argc, char** argv) {
     std::uint8_t service = 16;
     if (argc == 3 && std::string_view(argv[1]) == "--service") {
         const int parsed = std::atoi(argv[2]);
-        if (parsed == 6 || parsed == 14 || parsed == 16) service = static_cast<std::uint8_t>(parsed);
+        if (parsed == 6 || parsed == 14 || parsed == 15 || parsed == 16) service = static_cast<std::uint8_t>(parsed);
     }
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--check-telemetry") check_telemetry_fixture();

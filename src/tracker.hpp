@@ -20,6 +20,7 @@
 
 namespace tracker {
 inline constexpr std::uint32_t default_sample_interval_us = 20'000;
+inline constexpr std::uint32_t balanced_sample_interval_us = 16'667;
 inline constexpr std::uint32_t high_refresh_sample_interval_us = 10'000;
 
 struct Cancelled {};
@@ -29,7 +30,7 @@ public:
     enum class Reason { reopen_channel, services_exhausted };
     explicit PoseUnavailable(Reason why, bool saw_battery = false)
         : std::runtime_error(why == Reason::reopen_channel ? "No initial pose frames; reopening the AAP channel"
-                                                           : "No WinUSB pose frames across services 16, 14, and 6"),
+                                                           : "No WinUSB pose frames across services 16, 15, 14, and 6"),
           reason(why),
           had_battery(saw_battery) {}
     const Reason reason;
@@ -81,6 +82,7 @@ struct Update {
     std::size_t recenters = 0;
     std::uint8_t service = 16;
     double yaw_drift_rate = 0;
+    int udp_error = 0;
 };
 
 struct Controls {
@@ -104,7 +106,12 @@ private:
 };
 
 // A client may consume a raw frame and request neutral output while calibrating.
-using SampleHandler = std::function<bool(const motion::Rotation&, std::chrono::steady_clock::time_point)>;
+struct SampleFeedback {
+    bool neutral_output = false;
+    std::optional<motion::Rotation> preview_neutral{};
+};
+
+using SampleHandler = std::function<SampleFeedback(const motion::Rotation&, std::chrono::steady_clock::time_point)>;
 using PoseHandler = std::function<void(const std::array<double, 6>&)>;
 
 head_pose::Axes load_axes(const std::filesystem::path& path);

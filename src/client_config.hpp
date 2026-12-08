@@ -28,6 +28,28 @@ enum class UiLanguage : std::uint8_t {
     en_us = 2,
 };
 
+enum class SampleRateTier : std::uint8_t {
+    hz_50 = 50,
+    hz_60 = 60,   // Requests 16,667 us (~66.7 Hz hardware cadence on AirPods 4 ANC)
+    hz_100 = 100,
+};
+
+inline constexpr std::uint32_t sample_rate_interval_us(SampleRateTier tier) noexcept {
+    switch (tier) {
+        case SampleRateTier::hz_60: return 16'667u;
+        case SampleRateTier::hz_100: return 10'000u;
+        case SampleRateTier::hz_50: break;
+    }
+    return 20'000u;
+}
+
+inline constexpr SampleRateTier parse_sample_rate_tier(std::uint32_t hz, bool legacy_100hz = false) noexcept {
+    if (hz == 100) return SampleRateTier::hz_100;
+    if (hz == 60 || hz == 67) return SampleRateTier::hz_60;
+    if (hz == 50) return SampleRateTier::hz_50;
+    return legacy_100hz ? SampleRateTier::hz_100 : SampleRateTier::hz_50;
+}
+
 inline constexpr ThemeMode next_theme_mode(ThemeMode current) {
     switch (current) {
         case ThemeMode::dark_studio: return ThemeMode::light_modern;
@@ -60,6 +82,7 @@ struct JoystickButtonSpec {
 
 struct ClientSettings {
     bool invert_roll = true;
+    SampleRateTier sample_rate = SampleRateTier::hz_50;
     bool high_refresh_100hz = false;
     bool auto_track = true;
     std::uint64_t saved_device = 0;

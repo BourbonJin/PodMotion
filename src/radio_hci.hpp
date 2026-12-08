@@ -3,6 +3,37 @@
 #include "radio_aap.hpp"
 
 namespace radio {
+template <typename Hci>
+void observe_windows_acl_transfer(Hci& link, Bytes frames) {
+    while (frames.size() >= 4) {
+        const auto size = std::size_t(little16(frames, 2)) + 4;
+        if (size > frames.size()) return;
+        link.windows_acl(frames.first(size));
+        frames = frames.subspan(size);
+    }
+}
+
+template <typename Hci>
+Buffer route_controller_transfer(Hci& link, Bytes data, bool events) {
+    const auto header = events ? 2u : 4u;
+    const auto frame_size = [&](Bytes frame) {
+        return header + (events ? std::size_t(frame[1]) : std::size_t(little16(frame, 2)));
+    };
+    // An unframed transfer can be an Intel bootloader event on the bulk pipe.
+    for (auto frames = data; !frames.empty();) {
+        if (frames.size() < header || frame_size(frames) > frames.size()) return Buffer(data.begin(), data.end());
+        frames = frames.subspan(frame_size(frames));
+    }
+    Buffer visible;
+    for (auto frames = data; !frames.empty();) {
+        const auto frame = frames.first(frame_size(frames));
+        const auto reply = events ? link.controller_event(frame) : link.controller_acl(frame);
+        if (reply) visible.insert(visible.end(), reply->begin(), reply->end());
+        frames = frames.subspan(frame.size());
+    }
+    return visible;
+}
+
 // Single Classic AAP session on the controller. The calling transport serializes
 // access, and calls these methods at physical USB submission/completion time.
 class HciMux {

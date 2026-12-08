@@ -334,6 +334,7 @@ int list_physical_adapters() {
         const auto product = adapter::usb_product(upper);
         if (!product) continue;
         const bool is_mtk = adapter::is_mediatek_bluetooth_instance(upper);
+        const bool verified = is_mtk && *product == adapter::tested_mediatek;
         const auto compat_strings = read_string_list_property(devices.get(), dev, DEVPKEY_Device_CompatibleIds);
         std::vector<std::wstring_view> compat_views;
         for (const auto& s : compat_strings) compat_views.emplace_back(s);
@@ -347,10 +348,10 @@ int list_physical_adapters() {
 
         found.push_back({
             std::move(upper),
-            is_mtk ? "mediatek" : "standard",
+            verified ? "mediatek" : "standard",
             std::move(inf),
             std::move(name),
-            is_mtk,
+            verified,
         });
     }
 
@@ -380,32 +381,35 @@ bool select_driver(bool change, const wchar_t* instance, const wchar_t* inf = nu
     if (!change || targeting_winusb) {
         verify_bluetooth_target(devices.get(), device, instance);
     }
+    const bool inbox_bth = adapter::iequals_ascii(inf_name, L"bth.inf");
+    const auto list_type = inbox_bth ? SPDIT_COMPATDRIVER : SPDIT_CLASSDRIVER;
+    auto* list_device = inbox_bth ? &device : nullptr;
 
     SP_DEVINSTALL_PARAMS_W params{};
     params.cbSize = sizeof(params);
-    if (!SetupDiGetDeviceInstallParamsW(devices.get(), nullptr, &params)) fail("Read driver search options");
+    if (!SetupDiGetDeviceInstallParamsW(devices.get(), list_device, &params)) fail("Read driver search options");
     if (inf_path.size() >= std::size(params.DriverPath)) throw std::runtime_error("Driver INF path is too long");
     std::copy(inf_path.begin(), inf_path.end(), params.DriverPath);
     params.DriverPath[inf_path.size()] = L'\0';
     params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
     params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS | DI_FLAGSEX_NO_CLASSLIST_NODE_MERGE;
-    if (!SetupDiSetDeviceInstallParamsW(devices.get(), nullptr, &params) ||
-        !SetupDiBuildDriverInfoList(devices.get(), nullptr, SPDIT_CLASSDRIVER)) fail("Read drivers from the specified INF");
+    if (!SetupDiSetDeviceInstallParamsW(devices.get(), list_device, &params) ||
+        !SetupDiBuildDriverInfoList(devices.get(), list_device, list_type)) fail("Read drivers from the specified INF");
 
     for (DWORD index = 0;; ++index) {
         SP_DRVINFO_DATA_W driver{};
         driver.cbSize = sizeof(driver);
-        if (!SetupDiEnumDriverInfoW(devices.get(), nullptr, SPDIT_CLASSDRIVER, index, &driver)) {
+        if (!SetupDiEnumDriverInfoW(devices.get(), list_device, list_type, index, &driver)) {
             if (GetLastError() == ERROR_NO_MORE_ITEMS) break;
             fail("Enumerate the INF driver entries");
         }
         SP_DRVINFO_DETAIL_DATA_W details{};
         details.cbSize = sizeof(details);
-        if (!SetupDiGetDriverInfoDetailW(devices.get(), nullptr, &driver, &details, sizeof(details), nullptr) &&
+        if (!SetupDiGetDriverInfoDetailW(devices.get(), list_device, &driver, &details, sizeof(details), nullptr) &&
             GetLastError() != ERROR_INSUFFICIENT_BUFFER) fail("Read the INF entry details");
         if (!matches_section(inf_path, details.SectionName, section)) continue;
-        if (!SetupDiSetSelectedDriverW(devices.get(), nullptr, &driver) ||
-            !SetupDiOpenDeviceInfoW(devices.get(), instance, nullptr, DIOD_INHERIT_CLASSDRVS, &device))
+        if (!SetupDiSetSelectedDriverW(devices.get(), list_device, &driver) ||
+            (!inbox_bth && !SetupDiOpenDeviceInfoW(devices.get(), instance, nullptr, DIOD_INHERIT_CLASSDRVS, &device)))
             fail("Associate the chosen driver entry with the USB device instance");
         SP_DRVINFO_DATA_W selected{};
         selected.cbSize = sizeof(selected);
@@ -428,10 +432,9 @@ int wmain(int argc, wchar_t** argv) {
             if (argc == 3 && command == L"adapter-policy") {
                 const auto product = adapter::usb_product(argv[2]);
                 if (!product) return 64;
-                const auto transport = adapter::policy(*product).transport;
-                const std::wstring_view instance(argv[2]);
-                std::cout << (transport == adapter::Transport::mediatek_composite && instance.substr(21).starts_with(L"&MI_00\\")
-                    ? "mediatek\n" : "standard\n");
+                if (!adapter::is_mediatek_bluetooth_instance(argv[2])) std::cout << "standard\n";
+                else if (*product == adapter::tested_mediatek) std::cout << "mediatek\n";
+                else std::cout << "mediatek-experimental\n";
                 return 0;
             }
             if (argc == 3 && command == L"restore") {

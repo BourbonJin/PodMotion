@@ -31,14 +31,14 @@
 
 ---
 
-## 硬件兼容性分级（`v0.3.1`）
+## 硬件兼容性分级（`v0.3.2`）
 
 | 硬件模块 | 支持等级 | 型号范围 | 说明 |
 | --- | --- | --- | --- |
-| **USB 蓝牙控制器** | **已真机验证** | MediaTek 复合接口（`USB\VID_0489&PID_E111&MI_00`） | 已在 Windows 11 24H2–26H2 完成全流程闭环验证（`50 Hz` / `100 Hz` 姿态 + A2DP 立体声、`0xFC38` 休眠断连拦截、保留绑定热更新、一键恢复原厂驱动）。 |
-| **USB 蓝牙控制器** | **实验性支持** | Intel（`8087:*`，含 AX200/AX201/AX210/BE200 板载 USB 蓝牙）、Realtek（`0BDA:*`）、MediaTek（`0E8D:*`）及其他标准 `Class E0 / SubClass 01 / Prot 01` 接口 | 可直接在 `PodMotion-Setup-x64.exe` 下拉框选定并走 `standard_hci` 策略；首次切换前建议备好有线键鼠。 |
-| **AirPods / 耳机** | **已真机验证** | AirPods Pro 3（Apple PID `0x2027`）、AirPods 4（主动降噪版 `A3057`） | 默认命中 `SensorDataWX` 服务 `16` 与电量通知；AirPods 4（ANC）实测同时支持 `50.0 Hz` 与 100 Hz 高刷模式下原生 `99.5 Hz`。 |
-| **AirPods / 耳机** | **实验性支持** | AirPods Pro 1/2、AirPods 3 / 4 标准版、AirPods Max、Beats Fit Pro | 内置 `16 -> 14 -> 6` 服务号自动回退探测并按设备记忆。 |
+| **USB 蓝牙控制器** | **已真机验证** | MediaTek 复合接口（`USB\VID_0489&PID_E111&MI_00`）、Intel AX201（`USB\VID_8087&PID_0026`） | 已在 Windows 11 24H2–26H2 完成全流程闭环验证（免重启在线激活、重启冷启动、`50 / 60 / 100 Hz` 姿态 + A2DP 立体声、MediaTek `0xFC38` 休眠拦截、Intel 完整 SCO 描述符导出、热更新、一键恢复原厂驱动）。 |
+| **USB 蓝牙控制器** | **实验性支持** | 其他 Intel（`8087:*`，含 AX200/AX210/AX211/BE200）、Realtek（`0BDA:*`）、MediaTek（`0E8D:*`）及其他标准 `Class E0 / SubClass 01 / Prot 01` 接口 | 兼容 `&MI_xx` 复合接口与单节点 USB 蓝牙控制器，支持系统内置 `bth.inf` 备份与恢复；首次切换前建议备好有线键鼠。 |
+| **AirPods / 耳机** | **已真机验证** | AirPods 5（Apple PID `0x2030`）、AirPods Pro 3（`0x2027`）、AirPods 4（主动降噪版 `A3057`） | AirPods 5 自动命中 `SensorDataWX` 服务 `15`；AirPods Pro 3 与 AirPods 4（ANC）默认命中服务 `16`（支持 `50 / 60 / 100 Hz` 三档切换与电量遥测）。 |
+| **AirPods / 耳机** | **实验性支持** | AirPods Pro 1/2、AirPods 3 / 4 标准版、AirPods Max、Beats Fit Pro | 内置 `16 -> 15 -> 14 -> 6` 服务号自动回退探测并按设备记忆。 |
 
 欢迎测试其他蓝牙网卡或 AirPods 型号后通过 [硬件兼容性反馈模板](https://github.com/BourbonJin/PodMotion/issues/new?template=adapter-report.yml) 提交脱敏报告，详情见 [蓝牙适配器说明](../ADAPTERS.md)。
 

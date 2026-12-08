@@ -11,7 +11,8 @@ if ($parseErrors) { throw ($parseErrors | Out-String) }
 $fnNames = @(
     'Undo-FailedInstall','Restore-OemState','Complete-BackendRemoval','Start-Backend',
     'Read-RuntimeStatus','Wait-Online','Test-UsbipKernelReady','Confirm-UsbipDriver','Invoke-InstallUsbip',
-    'Wait-OriginalAdapter','Get-UpgradeDisposition'
+    'Wait-OriginalAdapter','Get-UpgradeDisposition','Test-OriginalDriverSource',
+    'Save-OriginalDriver','Restore-Adapter','Test-PhysicalAdapter','Remove-ObsoleteOemBackups'
 )
 $astFunctions = @{}
 foreach ($name in $fnNames) {
@@ -254,6 +255,91 @@ try {
     Set-Content -LiteralPath $oemRebootPending -Value 'Reboot needed' -Encoding ASCII
     Assert-Result ((Get-UpgradeDisposition) -eq 17) 'Pending OEM reboot must return 17 so setup prompts for Windows restart.'
     Write-Output 'PM-007 CheckUpgrade recovery disposition checks passed.'
+
+    . ([scriptblock]::Create($astFunctions['Restore-Adapter']))
+    $installRoot = Join-Path $tempRoot 'backend'
+    $fakeWindows = Join-Path $tempRoot 'WinFixture'
+    $driverTool = Join-Path $installRoot 'PodMotionRadioSetup.exe'
+    $fakeBth = Join-Path $fakeWindows 'INF\bth.inf'
+    New-Item -ItemType Directory -Path $installRoot, (Split-Path -Parent $fakeBth) | Out-Null
+    Set-Content -LiteralPath $fakeBth -Value '[Version]' -Encoding ASCII
+    $fixtureBthHash = (Get-FileHash -LiteralPath $fakeBth).Hash
+    $usbInstancePattern = '^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}(&MI_[0-9A-F]{2})?\\[^\\]+$'
+    $fixtureInstance = 'USB\VID_8087&PID_0026\AABBCCDDEEFF'
+    $script:fixtureInf = 'bth.inf'
+    $script:fixtureController = 'USB\ROOT_HUB30\FIXTURE'
+    $script:fixtureService = 'USBHUB3'
+    $script:fixtureBindCode = 0
+    function Get-TargetDevices { [PSCustomObject]@{ Status = 'OK'; InstanceId = $fixtureInstance } }
+    function Get-FileHash([string]$LiteralPath) {
+        Assert-Result ($LiteralPath -eq $fakeBth) 'Inbox fixture must hash the staged Windows INF.'
+        [PSCustomObject]@{ Hash = $fixtureBthHash }
+    }
+    function Get-DeviceProperty([string]$Instance, [string]$Key) {
+        switch ($Key) {
+            'DriverInfPath' { $script:fixtureInf }
+            'DriverInfSection' { 'BthUsbGeneric' }
+            'Parent' {
+                if ($Instance -eq $fixtureInstance) { $script:fixtureController }
+                else { 'PCI\FIXTURE' }
+            }
+            'Service' { if ($Instance -eq $script:fixtureController) { $script:fixtureService } }
+        }
+    }
+    function Invoke-FixtureDriverTool([string]$Action, [string]$Instance, [string]$Inf, [string]$Section) {
+        Assert-Result ($Instance -eq $fixtureInstance -and $Inf -eq $fakeBth -and $Section -eq 'BthUsbGeneric') 'Unexpected inbox INF, adapter, or section.'
+        $script:steps.Add($Action)
+        if ($Action -eq 'bind') { $script:fixtureInf = 'bth.inf' }
+        $script:LASTEXITCODE = $script:fixtureBindCode
+    }
+    Set-Alias -Name $driverTool -Value Invoke-FixtureDriverTool
+    Assert-Result (Test-PhysicalAdapter $fixtureInstance) 'Physical USB radio under PCI must be eligible.'
+    $script:fixtureService = 'usbip2_ude'
+    Assert-Result (!(Test-PhysicalAdapter $fixtureInstance)) 'A USB/IP child must be rejected by its parent service.'
+    $script:fixtureService = 'USBHUB3'
+
+    $previousSystemRoot = $env:SystemRoot
+    try {
+        $env:SystemRoot = $fakeWindows
+        $state = [PSCustomObject]@{ Phase = 'Preparing'; Instance = ''; Original = ''; DriverSection = '';
+            InfSHA256 = ''; Backup = ''; HardwareIds = @(); LocationPaths = @(); DriverVersion = ''; DriverProvider = '' }
+        $steps.Clear()
+        Save-OriginalDriver $state
+        Assert-Result ($state.Phase -eq 'Prepared' -and $state.Original -eq 'bth.inf' -and
+            !$state.Backup -and (Test-OriginalDriverSource $state)) 'Inbox driver must be prepared without an exported package.'
+        Assert-Result (($steps -join ',') -eq 'Preparing,inspect,Prepared') 'Expected read-only inspection before marking the inbox driver prepared.'
+
+        $steps.Clear()
+        $script:fixtureInf = 'winusb.inf'
+        $script:fixtureBindCode = 3010
+        $script:oemNeedsRestart = $true
+        $script:oemPnpStatus = 'Error'
+        Assert-Result ((Restore-Adapter $state) -eq 'PendingReboot' -and ($steps -join ',') -eq 'bind' -and
+            (Test-Path -LiteralPath $oemRebootPending)) 'Inbox recovery must bind the saved section and retain a pending reboot.'
+
+        $keepBackup = Join-Path $installRoot 'oem-backup-01010101010101010101010101010101'
+        $oldBackup = Join-Path $installRoot 'oem-backup-02020202020202020202020202020202'
+        New-Item -ItemType Directory -Path $keepBackup, $oldBackup | Out-Null
+        Remove-ObsoleteOemBackups
+        Assert-Result (Test-Path -LiteralPath $oldBackup) 'Reboot-pending recovery must retain the backups.'
+
+        $steps.Clear()
+        $script:oemNeedsRestart = $false
+        $script:oemPnpStatus = 'OK'
+        Assert-Result ((Restore-Adapter $state) -eq 'Ready' -and $steps.Count -eq 0 -and
+            !(Test-Path -LiteralPath $oemRebootPending)) 'Started inbox driver must be accepted without another bind.'
+        Remove-ObsoleteOemBackups (Join-Path $keepBackup 'saved.inf')
+        Assert-Result ((Test-Path -LiteralPath $keepBackup) -and
+            !(Test-Path -LiteralPath $oldBackup)) 'Cleanup must keep the active OEM backup and remove obsolete backups.'
+
+        Remove-Item -LiteralPath $rollback
+        $state.Phase = 'Installed'
+        $state | ConvertTo-Json | Set-Content -LiteralPath $journal -Encoding UTF8
+        Assert-Result ((Get-UpgradeDisposition) -eq 10) 'An inbox-backed installation must support normal upgrades.'
+        Set-Content -LiteralPath $rollback -Value 'Repeated failures' -Encoding ASCII
+        Assert-Result ((Get-UpgradeDisposition) -eq 16) 'Inbox-backed latched recovery must be retryable.'
+        Write-Output 'Inbox Bluetooth preparation, recovery, and upgrade checks passed.'
+    } finally { $env:SystemRoot = $previousSystemRoot }
 } finally {
     if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
 }

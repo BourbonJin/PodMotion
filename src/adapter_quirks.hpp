@@ -8,7 +8,6 @@
 #include <utility>
 
 namespace adapter {
-enum class Transport { standard_hci, mediatek_composite };
 enum class Vendor { other, mediatek, intel, realtek };
 
 struct Product {
@@ -16,22 +15,20 @@ struct Product {
     constexpr bool operator==(const Product&) const = default;
 };
 
-struct Policy {
-    Vendor vendor;
-    Transport transport;
-};
-
 inline constexpr Product tested_mediatek{0x0489, 0xe111};
 
-constexpr Policy policy(Product id) {
-    if (id == tested_mediatek) return {Vendor::mediatek, Transport::mediatek_composite};
+constexpr Vendor vendor(Product id) {
     switch (id.vid) {
-        case 0x8087: return {Vendor::intel, Transport::standard_hci};
-        case 0x0bda: return {Vendor::realtek, Transport::standard_hci};
+        case 0x8087: return Vendor::intel;
+        case 0x0bda: return Vendor::realtek;
         case 0x0e8d:
-        case 0x0489: return {Vendor::mediatek, Transport::standard_hci};
-        default: return {Vendor::other, Transport::standard_hci};
+        case 0x0489: return Vendor::mediatek;
+        default: return Vendor::other;
     }
+}
+
+constexpr bool startup_port_reset_due(Vendor vendor, unsigned failed_attempts) {
+    return failed_attempts >= (vendor == Vendor::intel ? 2u : 1u);
 }
 
 constexpr bool is_classic_hci(unsigned usb_class, unsigned subclass, unsigned protocol) {
@@ -69,14 +66,19 @@ constexpr bool iequals_ascii(std::wstring_view a, std::wstring_view b) {
     return true;
 }
 
+constexpr bool winusb_interface_ready(bool under_usbip, bool started, bool restart_pending,
+                                      unsigned problem, std::wstring_view inf, std::wstring_view service) {
+    return !under_usbip && started && !restart_pending && problem == 0 &&
+           iequals_ascii(inf, L"winusb.inf") && iequals_ascii(service, L"WINUSB");
+}
+
 constexpr bool istarts_with_ascii(std::wstring_view value, std::wstring_view prefix) {
     return value.size() >= prefix.size() && iequals_ascii(value.substr(0, prefix.size()), prefix);
 }
 
 constexpr bool is_mediatek_bluetooth_instance(std::wstring_view instance) {
     const auto product = usb_product(instance);
-    return product && *product == tested_mediatek && instance.size() > 27 &&
-           iequals_ascii(instance.substr(21, 7), L"&MI_00\\");
+    return product && vendor(*product) == Vendor::mediatek && instance.substr(21).starts_with(L"&MI_00\\");
 }
 
 constexpr bool has_classic_hci_compatible_id(std::span<const std::wstring_view> compatible_ids) {
@@ -100,10 +102,11 @@ constexpr bool has_blocked_usb_class(std::span<const std::wstring_view> compatib
 constexpr bool can_bind_winusb(std::wstring_view instance, bool bluetooth_class,
                                std::span<const std::wstring_view> compatible_ids,
                                bool virtual_usbip_parent) {
-    if (virtual_usbip_parent || !usb_product(instance)) return false;
+    const auto product = usb_product(instance);
+    if (virtual_usbip_parent || !product) return false;
     if (has_blocked_usb_class(compatible_ids)) return false;
     if (has_classic_hci_compatible_id(compatible_ids)) return true;
-    if (is_mediatek_bluetooth_instance(instance)) return true;
+    if (*product == tested_mediatek && is_mediatek_bluetooth_instance(instance)) return true;
     return bluetooth_class;
 }
 }  // namespace adapter

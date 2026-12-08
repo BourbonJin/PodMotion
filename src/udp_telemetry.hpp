@@ -73,11 +73,11 @@ inline constexpr bool sends_json_stream(OutputMode mode) {
 inline std::wstring format_endpoint_summary(const UdpConfig& cfg) {
     switch (cfg.mode) {
         case OutputMode::opentrack_binary:
-            return L"UDP 127.0.0.1:" + std::to_wstring(cfg.opentrack_port) + L" · OpenTrack 二进制";
+            return L"UDP 127.0.0.1:" + std::to_wstring(cfg.opentrack_port) + L" (OpenTrack Binary)";
         case OutputMode::json_stream:
-            return L"UDP 127.0.0.1:" + std::to_wstring(cfg.json_port) + L" · JSON 传感器流";
+            return L"UDP 127.0.0.1:" + std::to_wstring(cfg.json_port) + L" (JSON Stream)";
         case OutputMode::dual_stream:
-            return L"双路 UDP :" + std::to_wstring(cfg.opentrack_port) + L" (二进制) + :" +
+            return L"Dual UDP 127.0.0.1:" + std::to_wstring(cfg.opentrack_port) + L" (Binary) + :" +
                    std::to_wstring(cfg.json_port) + L" (JSON)";
     }
     return L"UDP 127.0.0.1:4242";

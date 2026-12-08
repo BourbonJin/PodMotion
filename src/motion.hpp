@@ -8,6 +8,8 @@
 #include <span>
 #include <vector>
 
+#include "sensor_service.hpp"
+
 namespace motion {
 using Bytes = std::span<const std::uint8_t>;
 
@@ -87,7 +89,8 @@ inline std::optional<Rotation> decode_report(Bytes data) {
         if (field->number == 1 && field->wire == 0) service = field->value;
         if (field->number == 3 && field->wire == 2) block = field->bytes;
     }
-    if ((service != 6 && service != 14 && service != 16) || block.size() != 58 ||
+    if (service > 255 || !valid_sensor_service(static_cast<std::uint8_t>(service)) ||
+        block.size() < 58 || block.size() > 128 ||
         block[0] != 1 || block[9] != 3) return std::nullopt;
 
     const int x_i = s16(block.subspan(20, 2));

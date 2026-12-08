@@ -81,7 +81,9 @@ enum class ActionId : int {
 
     // Preferences tab
     capture_hotkey,
-    toggle_high_refresh,
+    rate_50hz,
+    rate_60hz,
+    rate_100hz,
     toggle_invert_roll,
     toggle_sound,
     toggle_autostart,
@@ -121,6 +123,7 @@ struct DumpOptions {
     NavTab tab = NavTab::monitor;
     std::optional<client_config::ThemeMode> theme_override;
     std::optional<client_config::UiLanguage> lang_override;
+    std::optional<client_config::SampleRateTier> rate_override;
     UINT dpi = 192;  // 2x crisp Retina output by default for UI verification
 };
 
@@ -222,8 +225,6 @@ struct BackendState {
     bool pipe = false;
     bool legacy_present = false;
     bool rollback_flag = false;
-    bool winusb_reboot_flag = false;
-    bool oem_reboot_flag = false;
     std::optional<backend_status::RuntimeSnapshot> runtime;
     backend_status::UiBackendStatus ui_status = backend_status::UiBackendStatus::query_failed;
     ULONGLONG expires_at = 0;
@@ -282,6 +283,10 @@ public:
         if (dump_.lang_override) {
             settings_.language = *dump_.lang_override;
         }
+        if (dump_.rate_override) {
+            settings_.sample_rate = *dump_.rate_override;
+            settings_.high_refresh_100hz = (*dump_.rate_override == client_config::SampleRateTier::hz_100);
+        }
         english_ = client_storage::resolve_english_ui(settings_.language);
         english_atomic_.store(english_, std::memory_order_relaxed);
         status_title_ = tr().initializing;
@@ -289,8 +294,7 @@ public:
 
         controls_.invert_roll.store(settings_.invert_roll, std::memory_order_relaxed);
         controls_.sample_interval_us.store(
-            settings_.high_refresh_100hz ? tracker::high_refresh_sample_interval_us
-                                         : tracker::default_sample_interval_us,
+            client_config::sample_rate_interval_us(settings_.sample_rate),
             std::memory_order_relaxed);
         controls_.apply_udp(settings_.udp);
 
@@ -626,7 +630,7 @@ public:
                     angles = latest_angles_;
                     pose_message_pending_ = false;
                 }
-                if (can_center_ && !stopping_ && !minimized_.load(std::memory_order_relaxed)) {
+                if ((can_center_ || calibrating_) && !stopping_ && !minimized_.load(std::memory_order_relaxed)) {
                     displayed_angles_ = angles;
                     if (tab_ == NavTab::monitor) invalidate_window();
                 }
@@ -793,12 +797,18 @@ private:
         const int id = static_cast<int>(focus_id_);
         const int first_tab = static_cast<int>(ActionId::tab_monitor);
         const int first_mode = static_cast<int>(ActionId::mode_binary);
+        const int first_rate = static_cast<int>(ActionId::rate_50hz);
         if (id >= first_tab && id < first_tab + 3) {
             switch_tab(static_cast<NavTab>((id - first_tab + (backward ? 2 : 1)) % 3));
             return true;
         }
         if (id >= first_mode && id < first_mode + 3 && !calibrating_) {
             set_action_focus(static_cast<ActionId>(first_mode + (id - first_mode + (backward ? 2 : 1)) % 3));
+            activate_focused_action();
+            return true;
+        }
+        if (id >= first_rate && id < first_rate + 3 && !calibrating_) {
+            set_action_focus(static_cast<ActionId>(first_rate + (id - first_rate + (backward ? 2 : 1)) % 3));
             activate_focused_action();
             return true;
         }
@@ -940,6 +950,22 @@ private:
         invalidate_window();
     }
 
+    void set_sample_rate(client_config::SampleRateTier tier) {
+        if (calibrating_ || tier == settings_.sample_rate) return;
+        if (!client_storage::save_sample_rate_tier(settings_path_, tier)) {
+            system_note_ = tr().mode_save_err;
+            invalidate_window();
+            return;
+        }
+        settings_.sample_rate = tier;
+        settings_.high_refresh_100hz = (tier == client_config::SampleRateTier::hz_100);
+        controls_.sample_interval_us.store(
+            client_config::sample_rate_interval_us(tier),
+            std::memory_order_relaxed);
+        system_note_.clear();
+        invalidate_window();
+    }
+
     void toggle_language() {
         english_ = !english_;
         english_atomic_.store(english_, std::memory_order_relaxed);
@@ -1055,14 +1081,14 @@ private:
                 if (capturing_hotkey_) cancel_hotkey_capture();
                 else begin_hotkey_capture();
                 break;
-            case ActionId::toggle_high_refresh:
-                settings_.high_refresh_100hz = !settings_.high_refresh_100hz;
-                controls_.sample_interval_us.store(
-                    settings_.high_refresh_100hz ? tracker::high_refresh_sample_interval_us
-                                                 : tracker::default_sample_interval_us,
-                    std::memory_order_relaxed);
-                client_storage::save_high_refresh_100hz(settings_path_, settings_.high_refresh_100hz);
-                invalidate_window();
+            case ActionId::rate_50hz:
+                set_sample_rate(client_config::SampleRateTier::hz_50);
+                break;
+            case ActionId::rate_60hz:
+                set_sample_rate(client_config::SampleRateTier::hz_60);
+                break;
+            case ActionId::rate_100hz:
+                set_sample_rate(client_config::SampleRateTier::hz_100);
                 break;
             case ActionId::toggle_invert_roll:
                 settings_.invert_roll = !settings_.invert_roll;
@@ -1176,16 +1202,23 @@ private:
             dev_name = d.name;
             connected = d.connected;
         }
+        const auto backend_dir = backend_install_directory();
+        const auto log_file = backend_dir / L"radio-service.log";
+        std::error_code ec;
+        const bool current_missing = !std::filesystem::exists(log_file, ec) && !ec;
+        std::ifstream service_log(current_missing ? backend_dir / L"radio-service.prev.log" : log_file,
+                                  std::ios::binary);
         return app_meta::build_redacted_diagnostics({
             os_summary_, b_text, phase_text, stage_text,
             backend.pipe,
             backend.rollback_flag || backend.paused_by_rollback(),
-            backend.winusb_reboot_flag || backend.oem_reboot_flag || backend.needs_reboot(),
+            backend.needs_reboot(),
             backend.legacy_present,
             paired, connected, addr, dev_name, last_update_.service,
             last_update_.rate, static_cast<long long>(last_update_.longest_gap.count()),
             reconnects_, last_update_.yaw_drift_rate, settings_.udp,
-        });
+            static_cast<unsigned>(settings_.sample_rate), last_update_.udp_error,
+        }, service_log ? &service_log : nullptr);
     }
 
     void register_center_hotkey() {
@@ -1306,7 +1339,7 @@ private:
         };
         const auto ui_status = backend_status::resolve_ui_status(obs);
         backend_cache_ = {
-            svc.state, svc.pid, pipe, legacy, rollback, winusb_reboot, oem_reboot,
+            svc.state, svc.pid, pipe, legacy, rollback,
             std::move(runtime), ui_status, now + 1500,
         };
         return backend_cache_;
@@ -1465,10 +1498,20 @@ private:
             return client_i18n::strings(english_atomic_.load(std::memory_order_relaxed));
         };
         try {
+            const auto default_axes = [] {
+                return head_pose::calibrate({-0.425, 0.898, 0.117}, {0.275, 0.115, -0.954});
+            };
             const auto path = client_storage::calibration_path(data_dir_);
-            auto axes = std::filesystem::is_regular_file(path)
-                ? tracker::load_axes(path)
-                : head_pose::calibrate({-0.425, 0.898, 0.117}, {0.275, 0.115, -0.954});
+            head_pose::Axes axes = default_axes();
+            if (std::filesystem::is_regular_file(path)) {
+                try {
+                    axes = tracker::load_axes(path);
+                } catch (const std::exception&) {
+                    const auto& s = worker_tr();
+                    publish_calibration({s.missing_axes_title, s.missing_axes_detail,
+                                         {}, Clock::now() + 8s, 0, 0, 0.0f, false, false});
+                }
+            }
             std::uint8_t preferred_service = client_storage::load_device_service(settings_path_, address);
             std::uint8_t persisted_service = preferred_service;
             std::size_t reconnects = 0;
@@ -1538,8 +1581,9 @@ private:
                             publish({total, {}, {}, false, reconnects, false, saved_success_device});
                         },
                         &controls_,
-                        [&](const motion::Rotation& q, Clock::time_point now) {
-                            return calibration_session.on_sample(q, now, axes);
+                        [&](const motion::Rotation& q, Clock::time_point now) -> tracker::SampleFeedback {
+                            const bool calibrating = calibration_session.on_sample(q, now, axes);
+                            return {calibrating, calibration_session.locked_neutral()};
                         },
                         [&](const auto& pose) { publish_pose(pose); },
                         preferred_service, reopen_silent_channel);
@@ -1783,7 +1827,7 @@ private:
             status_detail_ = english_
                 ? (cal.detail + L"  " + std::to_wstring(left.count()) + L"s left.")
                 : (cal.detail + L"  剩余 " + std::to_wstring(left.count()) + L" 秒。");
-            displayed_angles_.reset();
+            displayed_angles_ = angles;
         } else if (tracking) {
             displayed_angles_ = angles;
             if (show_cal_result) {
@@ -1792,7 +1836,8 @@ private:
             } else {
                 status_title_ = holding_center_ ? s.hold_zero_title
                               : (now < centered_until_ ? s.centered_title : s.tracking_live_title);
-                status_detail_ = holding_center_ ? s.hold_zero_detail : s.tracking_live_detail;
+                status_detail_ = holding_center_ ? s.hold_zero_detail
+                               : (last_update_.udp_error != 0 ? s.udp_send_blocked_note : s.tracking_live_detail);
             }
         } else {
             displayed_angles_.reset();
@@ -2158,9 +2203,12 @@ private:
             d2d_.text(modes[i], d2d_.fmt_label(), mx, sy + 2.0f, mw, sh - 4.0f,
                       selected ? pal_.text_primary : pal_.text_secondary, Align::center);
         }
-        if (!output_note_.empty() || calibrating_) {
-            d2d_.text(calibrating_ ? std::wstring_view(s.cal_lock_output_note) : std::wstring_view(output_note_),
-                      d2d_.fmt_caption(), 20.0f, 95.0f, 500.0f, 24.0f, pal_.status_warn);
+        const bool udp_blocked = (worker_.joinable() || dump_.demo_pose) && last_update_.udp_error != 0;
+        if (!output_note_.empty() || calibrating_ || udp_blocked) {
+            const std::wstring_view note = calibrating_ ? std::wstring_view(s.cal_lock_output_note)
+                : (!output_note_.empty() ? std::wstring_view(output_note_)
+                                         : std::wstring_view(s.udp_send_blocked_note));
+            d2d_.text(note, d2d_.fmt_caption(), 20.0f, 95.0f, 500.0f, 24.0f, pal_.status_warn);
         }
 
         d2d_.panel(20.0f, 124.0f, 500.0f, 136.0f, 8.0f, pal_.surface_1, pal_.hairline);
@@ -2227,9 +2275,40 @@ private:
                   calibrating_ ? pal_.text_disabled : pal_.text_primary, Align::center, false, true);
         d2d_.hline(36.0f, 504.0f, 132.0f, pal_.hairline);
 
-        draw_preference_switch(ActionId::toggle_high_refresh, 132.0f, s.pref_high_refresh,
-                               settings_.high_refresh_100hz ? s.pref_high_refresh_on_desc : s.pref_high_refresh_off_desc,
-                               settings_.high_refresh_100hz, !calibrating_);
+        const wchar_t* rate_desc = settings_.sample_rate == client_config::SampleRateTier::hz_100
+            ? s.pref_rate_100_desc
+            : (settings_.sample_rate == client_config::SampleRateTier::hz_60
+                   ? s.pref_rate_60_desc
+                   : s.pref_rate_50_desc);
+        d2d_.text(s.pref_sample_rate, d2d_.fmt_label(), 36.0f, 132.0f, 102.0f, 38.0f, pal_.text_primary);
+        d2d_.text(rate_desc, d2d_.fmt_caption(), 142.0f, 132.0f, 190.0f, 38.0f,
+                  pal_.text_secondary, Align::left, false, true);
+        {
+            constexpr float rx = 338.0f, ry = 138.0f, rw = 166.0f, rh = 26.0f;
+            d2d_.panel(rx, ry, rw, rh, 5.5f, pal_.surface_2, pal_.hairline);
+            constexpr std::array<const wchar_t*, 3> rate_labels{L"50 Hz", L"60 Hz", L"100 Hz"};
+            constexpr std::array<ActionId, 3> rate_ids{
+                ActionId::rate_50hz, ActionId::rate_60hz, ActionId::rate_100hz};
+            constexpr std::array<client_config::SampleRateTier, 3> rate_tiers{
+                client_config::SampleRateTier::hz_50,
+                client_config::SampleRateTier::hz_60,
+                client_config::SampleRateTier::hz_100};
+            constexpr float seg_w = (rw - 4.0f) / 3.0f;
+            for (std::size_t i = 0; i < rate_labels.size(); ++i) {
+                const float sx = rx + 2.0f + seg_w * static_cast<float>(i);
+                add_zone(rate_ids[i], sx, ry + 2.0f, seg_w, rh - 4.0f, !calibrating_);
+                const bool selected = settings_.sample_rate == rate_tiers[i];
+                if (selected) {
+                    d2d_.panel(sx, ry + 2.0f, seg_w, rh - 4.0f, 4.5f, pal_.surface_1, pal_.hairline_strong);
+                } else if (!calibrating_ && (hover_id_ == rate_ids[i] || press_id_ == rate_ids[i])) {
+                    d2d_.fill_rect(sx, ry + 2.0f, seg_w, rh - 4.0f, 4.5f, pal_.surface_hover);
+                }
+                const Color fg = !calibrating_
+                    ? (selected ? pal_.text_primary : pal_.text_secondary)
+                    : pal_.text_disabled;
+                d2d_.text(rate_labels[i], d2d_.fmt_mono_xs(), sx, ry + 2.0f, seg_w, rh - 4.0f, fg, Align::center);
+            }
+        }
         d2d_.hline(36.0f, 504.0f, 170.0f, pal_.hairline);
         draw_preference_switch(ActionId::toggle_invert_roll, 170.0f, s.pref_invert_roll, s.pref_invert_roll_desc,
                                settings_.invert_roll, !calibrating_);
@@ -2400,6 +2479,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                     dump_opts.lang_override = client_config::UiLanguage::en_us;
                 else if (_wcsicmp(l.data(), L"zh") == 0 || _wcsicmp(l.data(), L"zh-CN") == 0)
                     dump_opts.lang_override = client_config::UiLanguage::zh_cn;
+            } else if (_wcsicmp(argv[i], L"--rate") == 0 && i + 1 < argc) {
+                const auto rate = std::wcstoul(argv[++i], nullptr, 10);
+                if (rate == 50 || rate == 60 || rate == 67 || rate == 100)
+                    dump_opts.rate_override = client_config::parse_sample_rate_tier(static_cast<std::uint32_t>(rate));
             } else if (_wcsicmp(argv[i], L"--tab") == 0 && i + 1 < argc) {
                 const std::wstring_view t = argv[++i];
                 if (t == L"output") dump_opts.tab = NavTab::output;

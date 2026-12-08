@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
             }
         }
         (void)usbip::from_descriptors(valid_dev_desc, bytes, 2);
-        (void)usbip::classic_hci_configuration(bytes, 0x81, 0x82, 0x02);
+        (void)usbip::classic_hci_configuration(bytes, 0x81, 0x82, 0x02, true);
         (void)usbip::mediatek_configuration(bytes);
         (void)usbip::mediatek_control(bytes);
 

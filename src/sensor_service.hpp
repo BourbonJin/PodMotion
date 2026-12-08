@@ -7,13 +7,18 @@
 
 namespace motion {
 inline constexpr bool valid_sensor_service(std::uint8_t service) {
-    return service == 6 || service == 14 || service == 16;
+    return service == 6 || service == 14 || service == 15 || service == 16;
 }
 
-inline constexpr std::array<std::uint8_t, 3> service_probe_order(std::uint8_t preferred = 16) {
-    if (preferred == 14) return {14, 16, 6};
-    if (preferred == 6) return {6, 16, 14};
-    return {16, 14, 6};
+inline constexpr bool scannable_sensor_service(std::uint8_t service) {
+    return service >= 1 && service <= 31;
+}
+
+inline constexpr std::array<std::uint8_t, 4> service_probe_order(std::uint8_t preferred = 16) {
+    if (preferred == 15) return {15, 16, 14, 6};
+    if (preferred == 14) return {14, 16, 15, 6};
+    if (preferred == 6) return {6, 16, 15, 14};
+    return {16, 15, 14, 6};
 }
 
 class ServiceProbe {
@@ -51,7 +56,7 @@ public:
     }
 
 private:
-    std::array<std::uint8_t, 3> candidates_;
+    std::array<std::uint8_t, 4> candidates_;
     std::size_t index_ = 0;
     std::uint8_t active_ = 16;
     bool locked_ = false;

@@ -4,6 +4,20 @@
 
 ---
 
+## 0.3.2 — Intel AX201 & AirPods 5 Support, 60 Hz Balanced Tier & Adapter Compatibility (2026-12-08)
+
+- **Intel AX201 (`USB\VID_8087&PID_0026`) Verified & Broad Single-Node Bluetooth Adapter Support**:
+  - Added dual-GUID WinUSB discovery (`{dee824ef-729b-4a0e-9c14-b7117d33a817}` composite + `GUID_DEVINTERFACE_USB_DEVICE` `{a5dcbf10-6530-11d2-901f-00c04fb951ed}` for single-node USB controllers) guarded by strict PnP `DN_STARTED`, `!DN_NEED_RESTART`, `problem == 0`, `winusb.inf`, `Service=WINUSB`, and non-USB/IP ancestry checks, unlocking Intel (`AX200/AX201/AX210/AX211/BE200`), single-function Realtek, and standalone USB Bluetooth dongles (including online WinUSB activation without reboot).
+  - Fixed `WinUsb_QueryDeviceInformation(DEVICE_SPEED)` mapping (`0..2 -> USB_SPEED_FULL (2)`, `3+ -> USB_SPEED_HIGH (3)`) so Full-Speed 12 Mbps Bluetooth controllers no longer fail `usbhub3` enumeration as Low-Speed devices.
+  - Preserved complete Bluetooth SCO `Interface 1` alternate-setting tables (supporting both 0-endpoint and standard 2 zero-bandwidth isochronous-endpoint `Alt 0` plus `Alt 1..N` normalized 7-byte USB 2.0 descriptors, with remote wakeup cleared) so `BTHUSB.SYS` + `ibtusb.sys` start cleanly while runtime SCO stays idle at `Alt 0`.
+  - Added Intel bootloader startup protection (leaving pre-attach HCI reset to Windows Bluetooth, deferring startup port cycling until the second failure, verifying `0xFC09` bulk firmware passthrough), Windows inbox `bth.inf` backup/recovery support, and runtime descriptor-based MediaTek composite detection.
+- **AirPods 5 (`PID 0x2030`) Verified (`SensorDataWX` Service `15`)**:
+  - Verified end-to-end on Apple AirPods 5 (`PID 0x2030`) over Intel AX201 (`8087:0026`) at ~50 Hz alongside stereo A2DP audio and battery notifications.
+  - Extended automatic AAP `SensorDataWX` service probing and per-headset MAC caching to **`16 -> 15 -> 14 -> 6`**, and added privacy-redacted `PodMotionProbe.exe inspect` and `scan` subcommands.
+- **60 Hz Balanced Tier, UDP Freshness & Richer Redacted Diagnostics**:
+  - Replaced the binary 50/100 Hz toggle with a 3-way **`50 Hz / 60 Hz / 100 Hz`** (`20,000 / 16,667 / 10,000 μs`) refresh selector in **Preferences** and deduplicated multi-frame AAP packets to emit only the newest orientation frame over UDP (reducing OpenTrack `Accela` micro-burst jitter).
+  - Fixed live pose preview and countdown updates during 4-step pitch calibration, isolated local UDP `sendto` errors from Bluetooth drops, added automatic fallback for corrupted `sensor-axes.txt`, cleared stale `reboot-required.flag` on OEM restore, and embedded redacted `radio-service.log` tail + USB/HCI startup trace into one-click **Copy Diagnostics**.
+
 ## 0.3.1 — Live 100 Hz High Refresh Mode, AirPods 4 (ANC) Verification & Flight-Sim FAQ (2026-12-04)
 
 - **Live 50 Hz / 100 Hz High Refresh Toggle**: Added a **100 Hz High Refresh (`100 Hz 高刷新率`)** toggle in **Preferences** (persisted atomically in `podmotion.ini`, default `50 Hz`) that dynamically switches the AAP `SensorDataWX` request interval between `20,000 μs` (50 Hz) and `10,000 μs` (100 Hz) on the active stream without reconnecting Bluetooth.

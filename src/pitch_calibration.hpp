@@ -211,7 +211,10 @@ public:
         std::size_t step = 0;
         float progress = 0.0f;
         std::optional<std::variant<Fit, Failure>> outcome;
+        Clock::time_point deadline{};
     };
+
+    std::optional<motion::Rotation> neutral_mean() const { return neutral_mean_; }
 
     void start(Clock::time_point now) {
         step_ = 0;
@@ -226,8 +229,9 @@ public:
     }
 
     StepResult update(const motion::Rotation& q, Clock::time_point now) {
-        if (now - step_started_ > step_timeout) {
-            return {Status::finished, step_, 1.0f, Failure::unstable};
+        const auto deadline = step_started_ + step_timeout;
+        if (now > deadline) {
+            return {Status::finished, step_, 1.0f, Failure::unstable, deadline};
         }
 
         if (step_ == 0) {
@@ -252,7 +256,7 @@ public:
             if (!in_range) {
                 reset_hold();
                 up_samples_.clear();
-                return {Status::waiting, step_, base_progress(), std::nullopt};
+                return {Status::waiting, step_, base_progress(), std::nullopt, step_started_ + step_timeout};
             }
             return collect_hold(q, now, nod_hold, 25, up_samples_, [&]() -> std::optional<Failure> {
                 const auto up_mean = steady_mean(up_samples_, 25);
@@ -275,7 +279,7 @@ public:
             if (!opposite_side) {
                 reset_hold();
                 down_samples_.clear();
-                return {Status::waiting, step_, base_progress(), std::nullopt};
+                return {Status::waiting, step_, base_progress(), std::nullopt, step_started_ + step_timeout};
             }
             return collect_hold(q, now, nod_hold, 25, down_samples_, [&]() -> std::optional<Failure> {
                 step_ = 3;
@@ -289,7 +293,7 @@ public:
         if (tilt_deg > max_center_tilt_deg) {
             reset_hold();
             center_samples_.clear();
-            return {Status::waiting, step_, base_progress(), std::nullopt};
+            return {Status::waiting, step_, base_progress(), std::nullopt, step_started_ + step_timeout};
         }
         return collect_hold(q, now, center_hold, 18, center_samples_, [&]() -> std::optional<Failure> {
             return std::nullopt;
@@ -325,14 +329,15 @@ private:
         if (held >= target && bucket.size() >= min_samples) {
             if (finalize) {
                 return {Status::finished, step_, 1.0f,
-                        fit_quick(neutral_samples_, up_samples_, down_samples_)};
+                        fit_quick(neutral_samples_, up_samples_, down_samples_), step_started_ + step_timeout};
             }
             if (const auto err = on_complete()) {
-                return {Status::finished, step_, 1.0f, *err};
+                return {Status::finished, step_, 1.0f, *err, step_started_ + step_timeout};
             }
-            return {Status::waiting, step_, base_progress(), std::nullopt};
+            return {Status::waiting, step_, base_progress(), std::nullopt, step_started_ + step_timeout};
         }
-        return {Status::holding, step_, base_progress() + frac / static_cast<float>(total_steps), std::nullopt};
+        return {Status::holding, step_, base_progress() + frac / static_cast<float>(total_steps),
+                std::nullopt, step_started_ + step_timeout};
     }
 
     std::size_t step_ = 0;

@@ -31,6 +31,7 @@ client_config::ClientSettings load_settings(const std::filesystem::path& setting
 std::uint8_t load_device_service(const std::filesystem::path& settings_ini, std::uint64_t address);
 
 bool save_invert_roll(const std::filesystem::path& settings_ini, bool invert);
+bool save_sample_rate_tier(const std::filesystem::path& settings_ini, client_config::SampleRateTier tier);
 bool save_high_refresh_100hz(const std::filesystem::path& settings_ini, bool enabled);
 bool save_device_address(const std::filesystem::path& settings_ini, std::uint64_t address);
 bool save_last_successful_device(const std::filesystem::path& settings_ini, std::uint64_t address);

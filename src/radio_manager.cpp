@@ -7,6 +7,7 @@
 #include <initguid.h>
 #include <devpkey.h>
 #include <devguid.h>
+#include <usbiodef.h>
 
 #include <algorithm>
 #include <atomic>
@@ -264,12 +265,59 @@ std::wstring driver_inf(const std::wstring& instance) {
     return result;
 }
 
-std::wstring radio_path(const std::wstring& instance) {
-    const Devices devices(&winusb_interface);
+template <std::size_t N>
+std::wstring_view devnode_string(DEVINST device, const DEVPROPKEY& key, wchar_t (&buffer)[N]) {
+    DEVPROPTYPE type = 0;
+    ULONG size = sizeof(buffer);
+    if (CM_Get_DevNode_PropertyW(device, &key, &type, reinterpret_cast<BYTE*>(buffer), &size, 0) != CR_SUCCESS ||
+        type != DEVPROP_TYPE_STRING || size < sizeof(wchar_t) || size > sizeof(buffer) ||
+        size % sizeof(wchar_t) != 0) return {};
+    const auto length = size / sizeof(wchar_t) - 1;
+    if (buffer[length] != L'\0') return {};
+    return {buffer, length};
+}
+
+struct UsbipAncestry {
+    bool under_usbip = false;
+    ULONG root_port = 0;
+};
+
+ULONG devnode_address(DEVINST device) {
+    ULONG address = 0, type = 0, size = sizeof(address);
+    if (CM_Get_DevNode_Registry_PropertyW(device, CM_DRP_ADDRESS, &type, &address, &size, 0) != CR_SUCCESS ||
+        type != REG_DWORD || size != sizeof(address)) return 0;
+    return address;
+}
+
+UsbipAncestry find_usbip_ancestry(DEVINST node) {
+    DEVINST child = node;
+    DEVINST parent{};
+    while (CM_Get_Parent(&parent, child, 0) == CR_SUCCESS) {
+        wchar_t service[128]{};
+        if (adapter::iequals_ascii(devnode_string(parent, DEVPKEY_Device_Service, service), L"usbip2_ude")) {
+            return {true, devnode_address(child)};
+        }
+        child = parent;
+    }
+    return {};
+}
+
+bool winusb_devnode_ready(DEVINST device) {
+    ULONG status = 0, problem = 0;
+    if (CM_Get_DevNode_Status(&status, &problem, device, 0) != CR_SUCCESS) return false;
+    wchar_t inf[MAX_PATH]{}, service[128]{};
+    return adapter::winusb_interface_ready(find_usbip_ancestry(device).under_usbip,
+        (status & DN_STARTED) != 0, (status & DN_NEED_RESTART) != 0, problem,
+        devnode_string(device, DEVPKEY_Device_DriverInfPath, inf),
+        devnode_string(device, DEVPKEY_Device_Service, service));
+}
+
+std::wstring find_radio_path(const std::wstring& instance, const GUID& interface_class) {
+    const Devices devices(&interface_class);
     for (DWORD index = 0;; ++index) {
         SP_DEVICE_INTERFACE_DATA interface{};
         interface.cbSize = sizeof(interface);
-        if (!SetupDiEnumDeviceInterfaces(devices.get(), nullptr, &winusb_interface, index, &interface)) {
+        if (!SetupDiEnumDeviceInterfaces(devices.get(), nullptr, &interface_class, index, &interface)) {
             if (GetLastError() == ERROR_NO_MORE_ITEMS) return {};
             fail("Enumerate WinUSB radio interfaces");
         }
@@ -284,8 +332,62 @@ std::wstring radio_path(const std::wstring& instance) {
         wchar_t id[MAX_DEVICE_ID_LEN]{};
         if (SetupDiGetDeviceInterfaceDetailW(devices.get(), &interface, detail, bytes, nullptr, &item) &&
             SetupDiGetDeviceInstanceIdW(devices.get(), &item, id, static_cast<DWORD>(std::size(id)), nullptr) &&
-            _wcsicmp(id, instance.c_str()) == 0) return detail->DevicePath;
+            _wcsicmp(id, instance.c_str()) == 0 && winusb_devnode_ready(item.DevInst)) return detail->DevicePath;
     }
+}
+
+std::wstring radio_path(const std::wstring& instance) {
+    auto path = find_radio_path(instance, winusb_interface);
+    if (!path.empty()) return path;
+    // The hub publishes this interface even when the original driver owns the device.
+    return find_radio_path(instance, GUID_DEVINTERFACE_USB_DEVICE);
+}
+
+void log_missing_winusb_interface(const std::wstring& instance, std::wstring_view original, std::ostream& log) {
+    const auto product = adapter::usb_product(instance);
+    if (!product) return;
+    char usb[10]{};
+    std::snprintf(usb, sizeof(usb), "%04X:%04X", unsigned(product->vid), unsigned(product->pid));
+    log << "WinUSB PnP: usb=" << usb;
+    if (std::wstring_view(instance).substr(21).starts_with(L"&MI_")) {
+        log << " mi=" << static_cast<char>(instance[25]) << static_cast<char>(instance[26]);
+    }
+
+    DEVINST device{};
+    const auto located = CM_Locate_DevNodeW(&device, const_cast<wchar_t*>(instance.c_str()), CM_LOCATE_DEVNODE_NORMAL);
+    if (located == CR_SUCCESS) {
+        ULONG status = 0, problem = 0;
+        const auto status_result = CM_Get_DevNode_Status(&status, &problem, device, 0);
+        if (status_result == CR_SUCCESS) {
+            log << " status=0x" << std::hex << status << std::dec << " prob=" << problem;
+        } else {
+            log << " status_query=0x" << std::hex << status_result << std::dec;
+        }
+
+        wchar_t inf_buffer[MAX_PATH]{}, service_buffer[128]{};
+        const auto inf = devnode_string(device, DEVPKEY_Device_DriverInfPath, inf_buffer);
+        const auto service = devnode_string(device, DEVPKEY_Device_Service, service_buffer);
+        log << " inf=" << (inf.empty() ? "unavailable" : adapter::iequals_ascii(inf, L"winusb.inf") ? "winusb" :
+                            adapter::iequals_ascii(inf, original) ? "original" : "other")
+            << " service=" << (service.empty() ? "unavailable" : adapter::iequals_ascii(service, L"winusb") ? "winusb" : "other");
+    } else {
+        log << " locate=0x" << std::hex << located << std::dec;
+    }
+
+    const auto log_interface = [&](GUID interface_class, std::string_view name) {
+        ULONG length = 0;
+        const auto listed = CM_Get_Device_Interface_List_SizeW(&length, &interface_class,
+            const_cast<wchar_t*>(instance.c_str()), CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        log << ' ' << name << '=';
+        if (listed == CR_SUCCESS) {
+            log << (length > 1 ? "present" : "missing");
+        } else {
+            log << "query-error(0x" << std::hex << listed << std::dec << ')';
+        }
+    };
+    log_interface(winusb_interface, "winusb_if");
+    log_interface(GUID_DEVINTERFACE_USB_DEVICE, "usb_dev_if");
+    log << '\n' << std::flush;
 }
 
 class ScHandle {
@@ -344,33 +446,6 @@ std::wstring usbip_controller_instance() {
         instance.size() != prefix.size() + 4 ||
         instance.find_first_not_of(L"0123456789ABCDEFabcdef", prefix.size()) != std::wstring::npos) return {};
     return instance;
-}
-
-struct UsbipAncestry {
-    bool under_usbip = false;
-    ULONG root_port = 0;
-};
-
-UsbipAncestry find_usbip_ancestry(DEVINST node) {
-    DEVINST child = node;
-    DEVINST parent{};
-    while (CM_Get_Parent(&parent, child, 0) == CR_SUCCESS) {
-        wchar_t name[128]{};
-        DEVPROPTYPE type = 0;
-        ULONG size = sizeof(name);
-        if (CM_Get_DevNode_PropertyW(parent, &DEVPKEY_Device_Service, &type,
-            reinterpret_cast<BYTE*>(name), &size, 0) == CR_SUCCESS && type == DEVPROP_TYPE_STRING &&
-            !_wcsicmp(name, L"usbip2_ude")) {
-            ULONG port = 0, reg_type = 0, port_size = sizeof(port);
-            if (CM_Get_DevNode_Registry_PropertyW(child, CM_DRP_ADDRESS, &reg_type, &port, &port_size, 0) != CR_SUCCESS ||
-                reg_type != REG_DWORD || port_size != sizeof(port)) {
-                port = 0;
-            }
-            return {true, port};
-        }
-        child = parent;
-    }
-    return {};
 }
 
 std::unordered_set<std::wstring> snapshot_virtual_bt_instances(const std::wstring& physical) {
@@ -443,36 +518,43 @@ std::string describe_usbip_children() {
         out << " children=none";
         return out.str();
     }
+    const auto describe_usb_identity = [&](DEVINST node) {
+        out << "port=" << devnode_address(node);
+        wchar_t id[MAX_DEVICE_ID_LEN]{};
+        if (CM_Get_Device_IDW(node, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS || _wcsupr_s(id, std::size(id)) != 0) return;
+        if (const auto product = adapter::usb_product(id)) {
+            char vp[10]{};
+            std::snprintf(vp, sizeof(vp), "%04X:%04X", unsigned(product->vid), unsigned(product->pid));
+            out << " usb=" << vp;
+        }
+    };
     out << " children=[";
     bool first_item = true;
     for (DEVINST cur = child;;) {
         if (!first_item) out << "; ";
         first_item = false;
-        ULONG port = 0, reg_type = 0, port_size = sizeof(port);
-        if (CM_Get_DevNode_Registry_PropertyW(cur, CM_DRP_ADDRESS, &reg_type, &port, &port_size, 0) != CR_SUCCESS ||
-            reg_type != REG_DWORD) port = 0;
         ULONG st = 0, prob = 0;
         CM_Get_DevNode_Status(&st, &prob, cur, 0);
-        wchar_t id[MAX_DEVICE_ID_LEN]{};
-        std::optional<adapter::Product> prod;
-        if (CM_Get_Device_IDW(cur, id, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) prod = adapter::usb_product(id);
-        out << "port=" << port;
-        if (prod) {
-            char vp[16]{};
-            std::snprintf(vp, sizeof(vp), "%04X:%04X", unsigned(prod->vid), unsigned(prod->pid));
-            out << " usb=" << vp;
-        }
+        describe_usb_identity(cur);
         out << " status=0x" << std::hex << st << std::dec << " prob=" << prob;
         DEVINST grand{};
         if (CM_Get_Child(&grand, cur, 0) == CR_SUCCESS) {
             out << " sub=(";
             bool sub_first = true;
             for (DEVINST sub = grand;;) {
-                if (!sub_first) out << ",";
+                if (!sub_first) out << ", ";
                 sub_first = false;
                 ULONG sst = 0, sprob = 0;
                 CM_Get_DevNode_Status(&sst, &sprob, sub, 0);
-                out << "0x" << std::hex << sst << std::dec << "/p" << sprob;
+                out << "0x" << std::hex << sst << std::dec << "/p" << sprob << ' ';
+                describe_usb_identity(sub);
+                wchar_t buffer[128]{};
+                const auto service = devnode_string(sub, DEVPKEY_Device_Service, buffer);
+                const bool safe_service = !service.empty() && std::all_of(service.begin(), service.end(), [](wchar_t ch) {
+                    return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9') ||
+                           ch == L'_' || ch == L'-' || ch == L'.';
+                });
+                out << " svc=" << (safe_service ? std::string(service.begin(), service.end()) : "unavailable");
                 DEVINST next_sub{};
                 if (CM_Get_Sibling(&next_sub, sub, 0) != CR_SUCCESS) break;
                 sub = next_sub;
@@ -500,10 +582,18 @@ unsigned relay_port(Child& relay, HANDLE stop) {
     const std::string_view prefix = "USB/IP 127.0.0.1:";
     while (GetTickCount64() < deadline && WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
         relay.collect();
-        const std::string_view output(relay.output());
-        const auto space = output.find(' ', prefix.size());
-        if (output.starts_with(prefix) && space != std::string_view::npos)
-            return parse_port(output.substr(prefix.size(), space - prefix.size()), 65535);
+        // The physical descriptor summary can precede the listener announcement.
+        for (std::string_view output = relay.output(); !output.empty();) {
+            const auto newline = output.find('\n');
+            const auto line = output.substr(0, newline);
+            if (line.starts_with(prefix)) {
+                const auto space = line.find(' ', prefix.size());
+                if (space != std::string_view::npos)
+                    return parse_port(line.substr(prefix.size(), space - prefix.size()), 65535);
+            }
+            if (newline == std::string_view::npos) break;
+            output.remove_prefix(newline + 1);
+        }
         if (!relay.active()) break;
         WaitForSingleObject(stop, 80);
     }
@@ -570,13 +660,14 @@ ULONG64 serve_radio(HANDLE job, HANDLE stop, const Path& directory, const Path& 
                                  L"--bus-id", L"1-1", L"--stop"});
         if (cancel.finish(4000) != 0) log << "USB/IP reconnect cancellation failed: " << cancel.output() << '\n';
     } catch (const std::exception& e) { log << "USB/IP reconnect cancellation: " << e.what() << '\n' << std::flush; }
+    // Detach closes the session socket. Give the relay time to join workers and flush its startup trace.
+    WaitForSingleObject(relay.process(), 1000);
+    relay.collect();
     if (failure) {
-        relay.collect();
         if (!relay.output().empty()) log << "Relay output: " << relay.output() << '\n' << std::flush;
         std::rethrow_exception(failure);
     }
     if (!fixture && result == WAIT_OBJECT_0 + 1) {
-        relay.collect();
         log << "Bluetooth relay disconnected. " << relay.output() << '\n' << std::flush;
     }
     if (fixture && result != WAIT_TIMEOUT) throw std::runtime_error("The simulated device disconnected before the session finished");
@@ -631,11 +722,13 @@ public:
         const auto rollback = directory_ / L"rollback.flag";
         const auto reboot_pending = directory_ / L"reboot-required.flag";
         const auto oem_reboot_pending = directory_ / L"oem-reboot-required.flag";
-        if (!adapter::usb_product(instance) || !original.starts_with(L"oem") ||
-            !original.ends_with(L".inf") || original.size() <= 7 ||
-            original.find_first_not_of(L"0123456789", 3) < original.size() - 4 ||
+        const auto product = adapter::usb_product(instance);
+        const bool oem_inf = original.starts_with(L"oem") && original.ends_with(L".inf") &&
+                             original.size() > 7 && original.find_first_not_of(L"0123456789", 3) == original.size() - 4;
+        if (!product || (!oem_inf && original != L"bth.inf") ||
             !usbip.is_absolute() || _wcsicmp(usbip.filename().c_str(), L"usbip.exe"))
             throw std::runtime_error("The installed radio configuration is invalid");
+        const auto vendor = adapter::vendor(*product);
 
         const auto restore = [&]() -> OemRestoreResult {
             require_idle_wpods();
@@ -648,6 +741,8 @@ public:
                 status_writer.publish(backend_status::Phase::rollback_failed, "oem-inf-mismatch");
                 throw std::runtime_error("OEM Bluetooth recovery incomplete. Use EmergencyRestoreBluetooth.bat.");
             }
+            std::error_code marker_error;
+            std::filesystem::remove(reboot_pending, marker_error);
             const auto deadline = GetTickCount64() + 20000;
             ULONG dev_status = 0, dev_problem = 0;
             bool need_restart = reboot_requested;
@@ -780,7 +875,9 @@ public:
                     restart_usbip_controller(usbip, events, power_before, log);
                     if (!events.running() || events.suspended || !service_running(L"usbip2_ude")) continue;
                 }
-                if (winusb && failures && std::exchange(startup_reset_available, false)) {
+                // Intel firmware can re-enumerate during startup. Retry attachment before cycling the port.
+                if (winusb && adapter::startup_port_reset_due(vendor, failures) &&
+                    std::exchange(startup_reset_available, false)) {
                     status_writer.publish(backend_status::Phase::retrying, "resetting-usb-port", 0, failures);
                     interface = reset_winusb(instance, events, power_before, log, true);
                 }
@@ -792,6 +889,7 @@ public:
                 if (!events.running() || events.suspended) continue;
                 if (interface.empty()) {
                     failure_stage = "winusb-interface-missing";
+                    log_missing_winusb_interface(instance, original, log);
                     throw std::runtime_error("The commissioned WinUSB interface did not appear");
                 }
                 const auto pre_existing_virtual = snapshot_virtual_bt_instances(instance);
@@ -822,6 +920,8 @@ public:
                             throw std::runtime_error("USB/IP imported the Bluetooth adapter but Windows sent no USB transfers");
                         }
                         if (relay_exited) {
+                            if (!ready) log << "Bluetooth relay exited during enumeration; " << describe_usbip_children()
+                                            << '\n' << std::flush;
                             failure_stage = ready ? "relay-disconnected" : "relay-exited-during-enum";
                             return false;
                         }
@@ -950,18 +1050,11 @@ private:
 
             const auto deadline = GetTickCount64() + 15000;
             while (events.running() && !events.suspended && events.power_changes == power_before) {
-                DEVINST device{};
-                ULONG status = 0, problem = 0;
-                if (CM_Locate_DevNodeW(&device, const_cast<wchar_t*>(instance.c_str()), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS &&
-                    CM_Get_DevNode_Status(&status, &problem, device, 0) == CR_SUCCESS &&
-                    (status & DN_STARTED) && !(status & DN_NEED_RESTART) && !problem &&
-                    adapter::iequals_ascii(driver_inf(instance), L"winusb.inf")) {
-                    auto path = radio_path(instance);
-                    if (!path.empty()) {
-                        log << (startup_retry ? "WinUSB is ready after the startup port reset\n"
-                                              : "WinUSB is ready without restarting Windows\n") << std::flush;
-                        return path;
-                    }
+                auto path = radio_path(instance);
+                if (!path.empty()) {
+                    log << (startup_retry ? "WinUSB is ready after the startup port reset\n"
+                                          : "WinUSB is ready without restarting Windows\n") << std::flush;
+                    return path;
                 }
                 if (GetTickCount64() >= deadline || WaitForSingleObject(events.stop.get(), 250) != WAIT_TIMEOUT) break;
             }
@@ -1003,7 +1096,7 @@ public:
             if (!raw_log) throw std::runtime_error("Cannot open the radio service log");
             TimestampedLogBuf ts_buf(raw_log.rdbuf());
             std::ostream log(&ts_buf);
-            log << "PodMotionRadioService v0.3.1 starting (online_activation="
+            log << "PodMotionRadioService v0.3.2 starting (online_activation="
                 << (try_online_activation ? 1 : 0) << ")\n" << std::flush;
             report(SERVICE_RUNNING);
             try { RadioManager{}.run(events_, log, try_online_activation); }

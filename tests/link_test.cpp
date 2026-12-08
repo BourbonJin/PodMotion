@@ -17,14 +17,11 @@ constexpr std::uint64_t kAddress = 0xaabbccddeeffULL;
 
 constexpr auto mediatek = adapter::usb_product(L"USB\\VID_0489&PID_E111&MI_00\\FIXTURE");
 constexpr auto intel = adapter::usb_product(L"USB\\VID_8087&PID_0033\\FIXTURE");
-static_assert(mediatek && adapter::policy(*mediatek).transport == adapter::Transport::mediatek_composite);
-static_assert(intel && adapter::policy(*intel).vendor == adapter::Vendor::intel &&
-              adapter::policy(*intel).transport == adapter::Transport::standard_hci);
-static_assert(adapter::policy({0x0bda, 1}).vendor == adapter::Vendor::realtek);
-static_assert(adapter::policy({0x0489, 0xe0cd}).vendor == adapter::Vendor::mediatek &&
-              adapter::policy({0x0489, 0xe0cd}).transport == adapter::Transport::standard_hci);
-static_assert(adapter::policy({0x0e8d, 0x0616}).vendor == adapter::Vendor::mediatek &&
-              adapter::policy({0x0e8d, 0x0616}).transport == adapter::Transport::standard_hci);
+static_assert(mediatek && *mediatek == adapter::tested_mediatek);
+static_assert(intel && adapter::vendor(*intel) == adapter::Vendor::intel);
+static_assert(adapter::vendor({0x0bda, 1}) == adapter::Vendor::realtek);
+static_assert(adapter::vendor({0x0489, 0xe0cd}) == adapter::Vendor::mediatek);
+static_assert(adapter::vendor({0x0e8d, 0x0616}) == adapter::Vendor::mediatek);
 static_assert(adapter::is_classic_hci(0xe0, 1, 1) && !adapter::is_classic_hci(0xff, 1, 1));
 static_assert(!adapter::usb_product(L"USB\\VID_0489&PID_E111&MI_G0\\FIXTURE"));
 static_assert(!adapter::usb_product(L"USB\\VID_0489&PID_E111\\"));
@@ -35,6 +32,12 @@ constexpr std::array<std::wstring_view, 1> kUsbHubCompat{L"USB\\Class_09&SubClas
 constexpr std::array<std::wstring_view, 0> kEmptyCompat{};
 static_assert(adapter::can_bind_winusb(L"USB\\VID_0489&PID_E111&MI_00\\FIXTURE", false, kEmptyCompat, false));
 static_assert(!adapter::can_bind_winusb(L"USB\\VID_0489&PID_E111&MI_01\\FIXTURE", false, kEmptyCompat, false));
+static_assert(adapter::is_mediatek_bluetooth_instance(L"USB\\VID_0489&PID_E0CD&MI_00\\FIXTURE"));
+static_assert(adapter::is_mediatek_bluetooth_instance(L"USB\\VID_0E8D&PID_0616&MI_00\\FIXTURE"));
+static_assert(!adapter::is_mediatek_bluetooth_instance(L"USB\\VID_0E8D&PID_0616&MI_01\\FIXTURE"));
+static_assert(adapter::can_bind_winusb(L"USB\\VID_0E8D&PID_0616&MI_00\\FIXTURE", true, kEmptyCompat, false));
+static_assert(!adapter::can_bind_winusb(L"USB\\VID_0E8D&PID_0616&MI_00\\FIXTURE", false, kEmptyCompat, false));
+static_assert(!adapter::can_bind_winusb(L"USB\\VID_0489&PID_E0CD&MI_00\\FIXTURE", true, kHidMouseCompat, false));
 static_assert(adapter::can_bind_winusb(L"USB\\VID_8087&PID_0033\\FIXTURE", false, kClassicHciCompat, false));
 static_assert(!adapter::can_bind_winusb(L"USB\\VID_8087&PID_0033\\FIXTURE", true, kClassicHciCompat, true));
 static_assert(!adapter::can_bind_winusb(L"USB\\VID_046D&PID_C52B\\FIXTURE", false, kHidMouseCompat, false));

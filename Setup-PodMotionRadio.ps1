@@ -44,7 +44,11 @@ function Get-DeviceProperty([string]$Instance, [string]$Key) {
 function Test-PhysicalAdapter([string]$Instance) {
     $node = $Instance
     while ($node) {
-        if ($node -like 'ROOT\USBIP_WIN2\*') { return $false }
+        try {
+            if ((Get-DeviceProperty $node 'Service') -eq 'usbip2_ude') { return $false }
+        } catch {
+            # A hardware node without a function service can still have a physical parent.
+        }
         if ($node -like 'PCI\*' -or $node -like 'ACPI\*') { return $true }
         try { $parent = Get-DeviceProperty $node 'Parent' }
         catch { return $false }
@@ -72,7 +76,8 @@ function Get-TargetDevices {
         if ($LASTEXITCODE -ne 0) { continue }
         if ($policy -eq 'mediatek') {
             $mtk += $device
-        } elseif ('USB\Class_E0&SubClass_01&Prot_01' -in @(Get-DeviceProperty $device.InstanceId 'CompatibleIds')) {
+        } elseif ($policy -eq 'mediatek-experimental' -or
+                  'USB\Class_E0&SubClass_01&Prot_01' -in @(Get-DeviceProperty $device.InstanceId 'CompatibleIds')) {
             $standard += $device
         }
     }
@@ -219,6 +224,44 @@ public static class PodMotionCodeIntegrity {
 function Confirm-PinnedFile([string]$Path, [string]$Hash) {
     if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Hash) {
         throw "SHA-256 mismatch: $Path"
+    }
+}
+
+function Test-OriginalDriverSource($State) {
+    if ($State.Original -eq 'bth.inf') {
+        return [bool]$State.DriverSection -and
+               (Test-Path -LiteralPath "$env:SystemRoot\INF\bth.inf" -PathType Leaf)
+    }
+    return $State.Backup -and $State.InfSHA256 -and
+           (Test-Path -LiteralPath $State.Backup -PathType Leaf) -and
+           ((Get-FileHash -LiteralPath $State.Backup -Algorithm SHA256).Hash -eq $State.InfSHA256)
+}
+
+function Remove-ObsoleteOemBackups([string]$KeepInf = '') {
+    if (!$installRoot -or ($oemRebootPending -and (Test-Path -LiteralPath $oemRebootPending)) -or
+        ($rebootPending -and (Test-Path -LiteralPath $rebootPending))) { return }
+    $root = Get-Item -LiteralPath $installRoot -Force -ErrorAction SilentlyContinue
+    if (!$root -or !$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    $rootPrefix = $root.FullName.TrimEnd('\') + '\'
+    $keepPath = if ($KeepInf) { [IO.Path]::GetFullPath($KeepInf) } else { '' }
+    foreach ($backup in (Get-ChildItem -LiteralPath $root.FullName -Directory -Filter 'oem-backup-*' -Force)) {
+        if ($backup.Name -notmatch '^oem-backup-[a-f0-9]{32}$' -or
+            !$backup.FullName.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+            $keepPath.StartsWith(($backup.FullName + '\'), [StringComparison]::OrdinalIgnoreCase)) { continue }
+        try {
+            # Walk one level at a time so reparse points are rejected before descent.
+            $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+            $pending.Push($backup)
+            while ($pending.Count) {
+                $dir = $pending.Pop()
+                if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse-point backup directory.' }
+                foreach ($entry in (Get-ChildItem -LiteralPath $dir.FullName -Force)) {
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse-point backup entry.' }
+                    if ($entry.PSIsContainer) { $pending.Push($entry) }
+                }
+            }
+            Remove-Item -LiteralPath $backup.FullName -Recurse -Force
+        } catch { Write-Warning 'Could not remove an obsolete OEM driver backup.' }
     }
 }
 
@@ -496,29 +539,34 @@ function Save-OriginalDriver($State) {
         if ($devices.Count -eq 1 -and $devices[0].Status -eq 'OK') {
             $instance = $devices[0].InstanceId.ToUpperInvariant()
             $original = Get-DeviceProperty $instance 'DriverInfPath'
-            if ($original -match '^oem\d+\.inf$') { break }
+            if ($original -match '^(oem\d+|bth)\.inf$') { break }
         }
         Start-Sleep -Milliseconds 600
     } until ((Get-Date) -gt $deadline)
-    if ($devices.Count -ne 1 -or $devices[0].Status -ne 'OK' -or $original -notmatch '^oem\d+\.inf$') {
-        throw 'Expected one eligible physical USB Bluetooth controller with an active OEM driver. Select the target USB Bluetooth adapter in setup after confirming its OEM driver is active.'
+    if ($devices.Count -ne 1 -or $devices[0].Status -ne 'OK' -or $original -notmatch '^(oem\d+|bth)\.inf$') {
+        throw 'Expected one physical USB Bluetooth controller with an active OEM or inbox Bluetooth driver. Check the selected controller in Device Manager.'
     }
 
+    $original = $original.ToLowerInvariant()
     $section = ([string](Get-DeviceProperty $instance 'DriverInfSection')).Trim()
     if (!$section) { throw 'Windows did not report the OEM driver INF section.' }
     $source = Join-Path "$env:SystemRoot\INF" $original
     $hash = (Get-FileHash -LiteralPath $source).Hash
-    $backup = (New-Item -ItemType Directory -Path (Join-Path $installRoot ("oem-backup-" + [Guid]::NewGuid().ToString('N')))).FullName
-    & "$env:SystemRoot\System32\pnputil.exe" /export-driver $original $backup | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "PnPUtil could not export $original. No takeover was attempted." }
-    $exported = @(Get-ChildItem -LiteralPath $backup -Filter '*.inf' -Recurse |
-        Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $hash })
-    if ($exported.Count -ne 1) { throw 'The backed up OEM INF does not uniquely match the current installed INF.' }
+    $backupInf = ''
+    if ($original -ne 'bth.inf') {
+        $backup = (New-Item -ItemType Directory -Path (Join-Path $installRoot ("oem-backup-" + [Guid]::NewGuid().ToString('N')))).FullName
+        & "$env:SystemRoot\System32\pnputil.exe" /export-driver $original $backup | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "PnPUtil could not export $original. No takeover was attempted." }
+        $exported = @(Get-ChildItem -LiteralPath $backup -Filter '*.inf' -Recurse |
+            Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $hash })
+        if ($exported.Count -ne 1) { throw 'The backed up OEM INF does not uniquely match the current installed INF.' }
+        $backupInf = $exported[0].FullName
+    }
     $State.Instance = $instance
     $State.Original = $original
     $State.DriverSection = $section
     $State.InfSHA256 = $hash
-    $State.Backup = $exported[0].FullName
+    $State.Backup = $backupInf
     $State.HardwareIds = @(Get-DeviceProperty $instance 'HardwareIds')
     $State.LocationPaths = @(Get-DeviceProperty $instance 'LocationPaths')
     $State.DriverVersion = Get-DeviceProperty $instance 'DriverVersion'
@@ -530,6 +578,7 @@ function Save-OriginalDriver($State) {
     if ($toolExit -ne 0) { throw "OEM driver inspection failed for $original section $section (exit $toolExit). $inspection" }
     $State.Phase = 'Prepared'
     Write-Journal $State
+    Remove-ObsoleteOemBackups $State.Backup
 }
 
 function Test-DeviceNeedsRestart([string]$Instance) {
@@ -576,7 +625,7 @@ function Wait-OriginalAdapter([string]$Instance, [bool]$RebootRequested = $false
 
 function Restore-Adapter($State) {
     if (!$State.Instance) { return 'Ready' }
-    if ($State.Instance -notmatch $usbInstancePattern -or $State.Original -notmatch '^oem\d+\.inf$') {
+    if ($State.Instance -notmatch $usbInstancePattern -or $State.Original -notmatch '^(oem\d+|bth)\.inf$') {
         throw 'The saved Bluetooth adapter identity is invalid.'
     }
     $actual = Get-DeviceProperty $State.Instance 'DriverInfPath'
@@ -584,6 +633,18 @@ function Restore-Adapter($State) {
     $infDirectory = Join-Path $env:SystemRoot 'INF'
     $inf = Join-Path $infDirectory $State.Original
     $rebootRequested = $false
+    if ($State.Original -eq 'bth.inf') {
+        if ($actual -eq 'bth.inf') { return (Wait-OriginalAdapter $State.Instance) }
+        if ($actual -ne 'winusb.inf' -and $actual) { throw "An unrelated driver is active for this device: $actual." }
+        if (!(Test-OriginalDriverSource $State)) { throw 'The inbox Bluetooth INF or its recorded section is unavailable.' }
+        & $driverTool bind $State.Instance $inf $State.DriverSection | Out-Host
+        if ($LASTEXITCODE -notin 0,3010) { throw 'Inbox Bluetooth driver recovery failed.' }
+        $rebootRequested = ($LASTEXITCODE -eq 3010)
+        if ((Get-DeviceProperty $State.Instance 'DriverInfPath') -ne 'bth.inf') {
+            throw 'The inbox Bluetooth driver was not selected after recovery.'
+        }
+        return (Wait-OriginalAdapter $State.Instance $rebootRequested)
+    }
     if ($State.InfSHA256) {
         if ($actual -match '^oem\d+\.inf$' -and
             (Get-FileHash -LiteralPath (Join-Path $infDirectory $actual)).Hash -eq $State.InfSHA256) {
@@ -667,6 +728,7 @@ function Complete-BackendRemoval($State) {
     if ($runtimeStatus -and (Test-Path -LiteralPath $runtimeStatus)) { Remove-Item -LiteralPath $runtimeStatus }
     $State.Phase = 'Removed'
     Write-Journal $State
+    Remove-ObsoleteOemBackups
 }
 
 function Undo-FailedInstall($State, [bool]$ServiceCreated) {
@@ -854,9 +916,7 @@ function Get-UpgradeDisposition {
         if ((Get-LegacyBackendState).Active) { return 13 }
         return 0
     }
-    $validBackup = $state.Instance -and $state.Backup -and $state.InfSHA256 -and
-                   (Test-Path -LiteralPath $state.Backup -PathType Leaf) -and
-                   ((Get-FileHash -LiteralPath $state.Backup -Algorithm SHA256).Hash -eq $state.InfSHA256)
+    $validBackup = $state.Instance -and (Test-OriginalDriverSource $state)
     if ($validBackup -and (($state.Phase -eq 'Restored') -or
         ($state.Phase -eq 'Installed' -and (Test-Path -LiteralPath $rollback -PathType Leaf)))) {
         if ($wpodsNow.AppRunning) { return 14 }
@@ -953,7 +1013,7 @@ try {
         Confirm-UsbipDriver
         Assert-WPodsIsolated
         Confirm-BackendSources
-        Confirm-PinnedFile $state.Backup $state.InfSHA256
+        if (!(Test-OriginalDriverSource $state)) { throw 'The original Bluetooth driver source is unavailable.' }
         try {
             Stop-Backend -KeepAdapter
             Copy-BackendFiles
@@ -1010,7 +1070,7 @@ try {
     if (Get-Stage) { throw 'The PodMotion service already exists.' }
     if ((Get-DeviceProperty $state.Instance 'DriverInfPath') -ne $state.Original) { throw 'The backed-up physical driver has changed. Uninstall and prepare the adapter again.' }
     Confirm-PinnedFile (Join-Path "$env:SystemRoot\INF" $state.Original) $state.InfSHA256
-    Confirm-PinnedFile $state.Backup $state.InfSHA256
+    if ($state.Original -ne 'bth.inf') { Confirm-PinnedFile $state.Backup $state.InfSHA256 }
     $serviceCreated = $false
     try {
         $settings = Join-Path $installRoot 'radio.ini'

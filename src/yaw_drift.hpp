@@ -17,6 +17,7 @@ public:
     using Clock = std::chrono::steady_clock;
 
     static constexpr double max_frame_jump_deg = 0.35;
+    static constexpr double max_frame_speed_deg_s = 17.5;  // 0.35 deg @ 20 ms, scales across arrival jitter
     static constexpr double stride_seconds = 0.25;
     static constexpr double max_stride_speed_deg_s = 1.8;
     static constexpr double max_stationary_tilt_span_deg = 0.8;
@@ -67,7 +68,8 @@ public:
             accumulated_offset_ += bias_rate_deg_s_ * dt;
 
             const double frame_step = motion::separation_deg(prev_q_, q);
-            if (frame_step > max_frame_jump_deg || !window_active_) {
+            const double jump_limit = std::max(max_frame_jump_deg, max_frame_speed_deg_s * dt);
+            if (frame_step > jump_limit || !window_active_) {
                 steady_seconds_ = 0.0;
                 start_window(now, q, pitch_deg, roll_deg);
             } else {
