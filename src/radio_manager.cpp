@@ -618,8 +618,11 @@ ULONG64 serve_radio(HANDLE job, HANDLE stop, const Path& directory, const Path& 
     DWORD interval_ms = fixture ? 4500 : 250;
     std::exception_ptr failure;
     try {
+        // Use low-latency (WSK receive events + kernel ring buffer) instead of default zero-copy
+        // (wsk_receive_irp.cpp), which unlocks IN URB TransferBuffer MDLs on the next loop iteration
+        // after enqueue_for_completion() and can trigger PFN_LIST_CORRUPT (0x4E / 0x9A) in BTHport.
         Child attach(job, usbip, {L"--tcp-port", local_port, L"attach", L"--remote", L"127.0.0.1",
-                                 L"--bus-id", L"1-1", L"--once", L"--terse"});
+                                 L"--bus-id", L"1-1", L"--once", L"--receive-mode", L"low-latency", L"--terse"});
         if (attach.finish(15000) != 0) throw std::runtime_error("USB/IP attach failed: " + attach.output());
         auto answer = std::string_view(attach.output());
         const auto start = answer.find_first_not_of(" \r\n\t");
@@ -629,7 +632,7 @@ ULONG64 serve_radio(HANDLE job, HANDLE stop, const Path& directory, const Path& 
         started = GetTickCount64();
         if (on_attached) on_attached(port);
         log << "Bluetooth USB/IP attached to 127.0.0.1:" << local << " on port " << port
-            << " at boot uptime " << started << " ms\n" << std::flush;
+            << " (low-latency) at boot uptime " << started << " ms\n" << std::flush;
         do {
             result = WaitForMultipleObjects(fixture ? 2 : 3, handles, FALSE, interval_ms);
             if (result == WAIT_FAILED) fail("Wait for the radio backend");
@@ -1096,7 +1099,7 @@ public:
             if (!raw_log) throw std::runtime_error("Cannot open the radio service log");
             TimestampedLogBuf ts_buf(raw_log.rdbuf());
             std::ostream log(&ts_buf);
-            log << "PodMotionRadioService v0.3.2 starting (online_activation="
+            log << "PodMotionRadioService v0.3.3 starting (online_activation="
                 << (try_online_activation ? 1 : 0) << ")\n" << std::flush;
             report(SERVICE_RUNNING);
             try { RadioManager{}.run(events_, log, try_online_activation); }

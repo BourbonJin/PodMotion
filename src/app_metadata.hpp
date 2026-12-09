@@ -13,7 +13,7 @@
 
 namespace app_meta {
 inline constexpr wchar_t product_name[] = L"PodMotion";
-inline constexpr wchar_t version_string[] = L"0.3.2";
+inline constexpr wchar_t version_string[] = L"0.3.3";
 inline constexpr wchar_t window_title[] = L"PodMotion";
 
 inline constexpr wchar_t opentrack_download_url[] =

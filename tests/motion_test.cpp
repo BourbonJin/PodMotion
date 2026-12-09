@@ -660,7 +660,7 @@ int main() {
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
               diag_text.find(L"target=60 Hz") != std::wstring::npos &&
               diag_text.find(L"[sendto_err=10013]") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.2") != std::wstring::npos,
+              diag_text.find(L"PodMotion v0.3.3") != std::wstring::npos,
               "diagnostic summary is pure English ASCII, strips PII, and exposes target rate and UDP error");
         check(diag_text.find(L"ServiceLogTail:") != std::wstring::npos &&
               diag_text.find(L"usb=8087:0026 status=0x180200A prob=10") != std::wstring::npos &&

@@ -4,6 +4,12 @@
 
 ---
 
+## 0.3.3 — Kernel BSOD Hotfix (`0x4E/0x9A` `PFN_LIST_CORRUPT`) via USB/IP Low-Latency Receive Mode (2026-12-09)
+
+- **Mitigated `PFN_LIST_CORRUPT` (`0x4E`, param 1 `0x9A`) Kernel Crash Under Concurrent Audio + Head-Tracking Load**:
+  - Root-caused `usbip2_ude.sys 0.9.8.1` default `--receive-mode zero-copy` (`drivers/ude/wsk_receive_irp.cpp`) completing IN URBs via `WdfDpcEnqueue` before calling `ctx.mdl_buf.reset()` (`MmUnlockPages`) on the next loop iteration, allowing `BTHport.sys` to free the URB `TransferBuffer` pool page while its MDL lock was still held.
+  - Switched `PodMotionRadioService.exe` (`usbip.exe attach`) to **`--receive-mode low-latency`**, which routes loopback receive traffic through `usbip2_ude.sys`'s `WskReceiveEvent` + `NonPagedPoolNx` ring-buffer path (`wsk_receive_events.cpp`) and eliminates per-URB `MmProbeAndLockPages` on IN transfers while keeping the upstream Microsoft WHLK-signed `usbip-win2 0.9.8.1` driver unchanged.
+
 ## 0.3.2 — Intel AX201 & AirPods 5 Support, 60 Hz Balanced Tier & Adapter Compatibility (2026-12-08)
 
 - **Intel AX201 (`USB\VID_8087&PID_0026`) Verified & Broad Single-Node Bluetooth Adapter Support**:
