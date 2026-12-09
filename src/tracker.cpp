@@ -8,6 +8,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <fstream>
 #include <limits>
 
@@ -301,7 +302,11 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
     auto service_attempt_at = now;
     bool nudged_service = false;
     auto last_report = now;
-    std::size_t last_packets = 0;
+    // Displayed rate counts decoded sensor frames over a 1 s sliding window. A 250 ms window
+    // holds only 12-13 frames at 50 Hz, so it alternated between 48 and 52 Hz on its own, and
+    // counting UDP packets hid frames the firmware batched into one AAP packet.
+    std::size_t sensor_frames = 0;
+    std::deque<std::pair<Clock::time_point, std::size_t>> rate_history;
     std::size_t consecutive_udp_errors = 0;
     bool was_holding_center = false;
     Update update{State::centering};
@@ -326,6 +331,7 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
             if (!probe.accept_frame(static_cast<std::uint8_t>(candidate.service))) continue;
             update.service = probe.current();
             if (!continuity.accept(candidate, batch_now)) continue;
+            ++sensor_frames;
             const SampleFeedback fb = sample ? sample(candidate, batch_now) : SampleFeedback{};
             if (fb.neutral_output) {
                 center.reset();
@@ -431,7 +437,7 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
                     update.state = State::tracking;
                     report(update);
                     last_report = now;
-                    last_packets = update.packets;
+                    rate_history.assign(1, {now, sensor_frames});
                 }
             }
         }
@@ -465,10 +471,13 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
             update.rate = 0;
             report(update);
         } else if (update.state == State::tracking && now - last_report >= 250ms) {
-            update.rate = (update.packets - last_packets) / std::chrono::duration<double>(now - last_report).count();
+            rate_history.emplace_back(now, sensor_frames);
+            while (rate_history.size() > 2 && now - rate_history[1].first >= 1s) rate_history.pop_front();
+            const auto& [since, frames_then] = rate_history.front();
+            const double window = std::chrono::duration<double>(now - since).count();
+            if (window > 0) update.rate = (sensor_frames - frames_then) / window;
             report(update);
             last_report = now;
-            last_packets = update.packets;
         }
     }
     return update.packets;

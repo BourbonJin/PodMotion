@@ -80,15 +80,7 @@ inline double q15(Bytes data) {
     return s16(data) / 32768.0;
 }
 
-inline std::optional<Rotation> decode_report(Bytes data) {
-    std::uint64_t service = 0;
-    Bytes block;
-    while (!data.empty()) {
-        const auto field = read_field(data);
-        if (!field) return std::nullopt;
-        if (field->number == 1 && field->wire == 0) service = field->value;
-        if (field->number == 3 && field->wire == 2) block = field->bytes;
-    }
+inline std::optional<Rotation> decode_imu_block(std::uint64_t service, Bytes block) {
     if (service > 255 || !valid_sensor_service(static_cast<std::uint8_t>(service)) ||
         block.size() < 58 || block.size() > 128 ||
         block[0] != 1 || block[9] != 3) return std::nullopt;
@@ -117,6 +109,27 @@ inline std::optional<Rotation> decode_report(Bytes data) {
     return Rotation{service, x/magnitude, y/magnitude, z/magnitude, w/magnitude};
 }
 
+inline std::optional<Rotation> decode_report(Bytes data) {
+    std::uint64_t service = 0;
+    Bytes block;
+    while (!data.empty()) {
+        const auto field = read_field(data);
+        if (!field) return std::nullopt;
+        if (field->number == 1 && field->wire == 0) service = field->value;
+        if (field->number == 3 && field->wire == 2) block = field->bytes;
+    }
+    return decode_imu_block(service, block);
+}
+
+inline std::optional<Rotation> decode_compact_report(Bytes data) {
+    // Compact SensorDataWX top-level field 3: 2-byte little-endian service ID
+    // followed directly by the 58..128-byte IMU report block (emitted by AirPods
+    // Pro 3 alongside active A2DP audio instead of nested field 7).
+    if (data.size() < 60 || data.size() > 130) return std::nullopt;
+    const std::uint16_t service = static_cast<std::uint16_t>(data[0] | (std::uint16_t(data[1]) << 8));
+    return decode_imu_block(service, data.subspan(2));
+}
+
 inline std::vector<Rotation> decode(Bytes data) {
     if (data.size() < 12 || !std::equal(std::begin(sensor_header), std::end(sensor_header), data.begin()))
         return {};
@@ -128,8 +141,12 @@ inline std::vector<Rotation> decode(Bytes data) {
     while (!data.empty()) {
         const auto field = read_field(data);
         if (!field) return {};
-        if (field->number != 7 || field->wire != 2) continue;
-        if (const auto sample = decode_report(field->bytes)) samples.push_back(*sample);
+        if (field->wire != 2) continue;
+        if (field->number == 7) {
+            if (const auto sample = decode_report(field->bytes)) samples.push_back(*sample);
+        } else if (field->number == 3) {
+            if (const auto sample = decode_compact_report(field->bytes)) samples.push_back(*sample);
+        }
     }
     return samples;
 }

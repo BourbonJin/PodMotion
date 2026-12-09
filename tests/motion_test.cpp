@@ -59,6 +59,37 @@ int main() {
         report.push_back(0);
         check(!motion::decode_report(report), "reject an oversized pose report");
     }
+    {
+        // Compact top-level field 3 format: 2-byte LE service ID + 58-byte IMU block
+        // (emitted by AirPods Pro 3 when A2DP audio is playing alongside SensorDataWX).
+        const std::array<std::uint8_t, 79> compact_real{
+            0x04,0x00,0x04,0x00,0x17,0x00,0x00,0x00,0x10,0x00,0x43,0x00,
+            0x08,0x87,0x46,0x10,0x03,0x1a,0x3c,
+            0x10,0x00,
+            0x01,0xc0,0x18,0x62,0xc2,0xa9,0x08,0x00,0x00,0x03,0x00,0x43,0x11,0xe2,0x53,0x23,0x00,0x00,0x00,0x00,
+            0xcb,0x98,0x3b,0xf6,0x0a,0xf2,0x0d,0x00,0x12,0x00,0xef,0xff,0x57,0x85,0x03,0xcd,0x63,0x04,
+            0x01,0x00,0x07,0x00,0x02,0x00,0xf1,0xfe,0xaf,0x03,0x44,0x01,0x21,0x14,0xc8,0x38,0xf5,0x8c,0x00,0x00
+        };
+        const auto decoded = motion::decode(compact_real);
+        check(decoded.size() == 1 && decoded[0].service == 16 &&
+              std::abs(decoded[0].x - (-26421.0 / 32768.0)) < 1e-6 &&
+              std::abs(decoded[0].y - (-2501.0 / 32768.0)) < 1e-6 &&
+              std::abs(decoded[0].z - (-3574.0 / 32768.0)) < 1e-6 &&
+              decoded[0].w > 0.5 && decoded[0].w < 0.6,
+              "decode compact top-level field-3 SensorDataWX pose report");
+
+        auto bad_service = compact_real;
+        bad_service[19] = 99;
+        check(motion::decode(bad_service).empty(), "reject compact field-3 report with unsupported service");
+
+        auto bad_high_byte = compact_real;
+        bad_high_byte[20] = 1;  // service = 272 (> 255)
+        check(motion::decode(bad_high_byte).empty(), "reject compact field-3 report with non-zero service high byte");
+
+        auto uninit_compact = compact_real;
+        for (std::size_t i = 41; i < 47; ++i) uninit_compact[i] = 0;  // zero quaternion with non-vertical gravity
+        check(motion::decode(uninit_compact).empty(), "reject uninitialized zero-quaternion compact field-3 frame");
+    }
     const auto config = motion::service_request(16, 40'000, 0x73);
     const std::array<std::uint8_t, 27> documented_request{
         4,0,4,0,0x17,0,0,0,0x10,0,15,0,8,0x73,0x42,11,8,16,0x10,2,0x1a,5,1,0x40,0x9c,0,0

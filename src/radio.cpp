@@ -741,6 +741,11 @@ void serve(Device& device, unsigned short port, bool require_kernel = false) {
             const DWORD no_timeout = 0;
             if (setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&no_timeout), sizeof(no_timeout)))
                 fail("Configure the USB/IP transfer socket", WSAGetLastError());
+            // usbip2_ude sends with WSK_FLAG_NODELAY and Linux usbipd also disables Nagle. Small URB
+            // completions (HCI events, A2DP OUT acks) must not wait for a delayed ACK on loopback.
+            const BOOL no_delay = TRUE;
+            if (setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&no_delay), sizeof(no_delay)))
+                std::cerr << "TCP_NODELAY unavailable: " << WSAGetLastError() << '\n' << std::flush;
             listener.close();
             device.attached();
             try {

@@ -4,11 +4,16 @@
 
 ---
 
-## 0.3.3 — Kernel BSOD Hotfix (`0x4E/0x9A` `PFN_LIST_CORRUPT`) via USB/IP Low-Latency Receive Mode (2026-12-09)
+## 0.3.3 — BSOD Hotfix (`0x4E/0x9A`), Active-Audio Pose Decoding & Relay Latency Fix (2026-12-09)
 
 - **Mitigated `PFN_LIST_CORRUPT` (`0x4E`, param 1 `0x9A`) Kernel Crash Under Concurrent Audio + Head-Tracking Load**:
-  - Root-caused `usbip2_ude.sys 0.9.8.1` default `--receive-mode zero-copy` (`drivers/ude/wsk_receive_irp.cpp`) completing IN URBs via `WdfDpcEnqueue` before calling `ctx.mdl_buf.reset()` (`MmUnlockPages`) on the next loop iteration, allowing `BTHport.sys` to free the URB `TransferBuffer` pool page while its MDL lock was still held.
-  - Switched `PodMotionRadioService.exe` (`usbip.exe attach`) to **`--receive-mode low-latency`**, which routes loopback receive traffic through `usbip2_ude.sys`'s `WskReceiveEvent` + `NonPagedPoolNx` ring-buffer path (`wsk_receive_events.cpp`) and eliminates per-URB `MmProbeAndLockPages` on IN transfers while keeping the upstream Microsoft WHLK-signed `usbip-win2 0.9.8.1` driver unchanged.
+  - Root-caused `usbip2_ude.sys 0.9.8.1` default `--receive-mode zero-copy` (`drivers/ude/wsk_receive_irp.cpp`, upstream `vadimgrn/usbip-win2#209`) completing IN URBs via `WdfDpcEnqueue` before calling `ctx.mdl_buf.reset()` (`MmUnlockPages`) on the next loop iteration, allowing `BTHport.sys` to free the URB `TransferBuffer` pool page while its MDL lock was still held.
+  - Switched `PodMotionRadioService.exe` (`usbip.exe attach`) to **`--receive-mode low-latency`**, routing loopback receive traffic through `usbip2_ude.sys`'s `WskReceiveEvent` + `NonPagedPoolNx` ring-buffer path (`wsk_receive_events.cpp`) and eliminating per-URB `MmProbeAndLockPages` on IN transfers while keeping the upstream Microsoft WHLK-signed `usbip-win2 0.9.8.1` driver unchanged.
+- **Fixed Pose Stream Loss During Active A2DP Audio Playback (Compact `SensorDataWX` `field 3`)**:
+  - Added compact top-level `field 3` (`uint16_le service ID + 58..128-byte IMU block`) decoding in `src/motion.hpp` alongside standard nested `field 7` reports, fixing zero-pose decoding when AirPods Pro 3 (`PID 0x2027`) switches to compact framing during active stereo audio playback.
+- **USB/IP Loopback `TCP_NODELAY` & Stable Sensor Rate Readout**:
+  - Enabled `TCP_NODELAY` on the `PodMotionRadio.exe` loopback USB/IP socket to match `usbip2_ude.sys`'s `WSK_FLAG_NODELAY` and prevent delayed-ACK stalls on small HCI/ACL completions.
+  - Switched displayed stream rate calculation in `src/tracker.cpp` from a 250 ms UDP packet window to a 1-second sliding window of decoded sensor frames (while continuing to emit only the newest frame per batched AAP packet over UDP).
 
 ## 0.3.2 — Intel AX201 & AirPods 5 Support, 60 Hz Balanced Tier & Adapter Compatibility (2026-12-08)
 
