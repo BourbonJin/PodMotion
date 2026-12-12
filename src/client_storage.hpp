@@ -11,7 +11,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include "client_config.hpp"
 
@@ -20,6 +22,7 @@ std::filesystem::path executable_path();
 std::filesystem::path application_directory();
 std::filesystem::path settings_directory(const std::filesystem::path& application);
 std::filesystem::path calibration_path(const std::filesystem::path& data_dir);
+std::wstring format_os_summary(std::wstring_view build, std::optional<std::uint32_t> ubr = std::nullopt);
 std::wstring query_os_summary();
 
 bool detect_system_dark_mode();
@@ -31,6 +34,7 @@ client_config::ClientSettings load_settings(const std::filesystem::path& setting
 std::uint8_t load_device_service(const std::filesystem::path& settings_ini, std::uint64_t address);
 
 bool save_invert_roll(const std::filesystem::path& settings_ini, bool invert);
+bool save_translation_mode(const std::filesystem::path& settings_ini, client_config::TranslationMode mode);
 bool save_sample_rate_tier(const std::filesystem::path& settings_ini, client_config::SampleRateTier tier);
 bool save_high_refresh_100hz(const std::filesystem::path& settings_ini, bool enabled);
 bool save_device_address(const std::filesystem::path& settings_ini, std::uint64_t address);

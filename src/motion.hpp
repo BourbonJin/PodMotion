@@ -18,6 +18,16 @@ struct Rotation {
     double x, y, z, w;
 };
 
+struct ImuFrame {
+    Rotation rotation;
+    std::uint32_t ts1 = 0;
+    std::uint32_t ts2 = 0;
+    int f26[3]{};
+    int f32[3]{};
+    int user_accel[3]{};
+    int gravity[3]{};
+};
+
 inline constexpr std::uint8_t sensor_header[] = {4, 0, 4, 0, 0x17, 0, 0, 0, 0x10, 0};
 
 // The documented SensorDataWX service setting uses microseconds. An interval of zero stops it.
@@ -76,11 +86,18 @@ inline int s16(Bytes data) {
     return value;
 }
 
+inline std::uint32_t u32(Bytes data) {
+    return static_cast<std::uint32_t>(data[0]) |
+           (static_cast<std::uint32_t>(data[1]) << 8) |
+           (static_cast<std::uint32_t>(data[2]) << 16) |
+           (static_cast<std::uint32_t>(data[3]) << 24);
+}
+
 inline double q15(Bytes data) {
     return s16(data) / 32768.0;
 }
 
-inline std::optional<Rotation> decode_imu_block(std::uint64_t service, Bytes block) {
+inline std::optional<ImuFrame> decode_imu_frame_block(std::uint64_t service, Bytes block) {
     if (service > 255 || !valid_sensor_service(static_cast<std::uint8_t>(service)) ||
         block.size() < 58 || block.size() > 128 ||
         block[0] != 1 || block[9] != 3) return std::nullopt;
@@ -88,14 +105,14 @@ inline std::optional<Rotation> decode_imu_block(std::uint64_t service, Bytes blo
     const int x_i = s16(block.subspan(20, 2));
     const int y_i = s16(block.subspan(22, 2));
     const int z_i = s16(block.subspan(24, 2));
+    const int gx = s16(block.subspan(44, 2));
+    const int gy = s16(block.subspan(46, 2));
+    const int gz = s16(block.subspan(48, 2));
     if (x_i == 0 && y_i == 0 && z_i == 0) {
         // Right after starting SensorDataWX, AirPods can emit several frames where
         // the quaternion fields are still zero while gravity (bytes 44..49, milli-g)
         // is already non-vertical. Reject uninitialized zero-quaternion frames.
-        const double gx = s16(block.subspan(44, 2));
-        const double gy = s16(block.subspan(46, 2));
-        const double gz = s16(block.subspan(48, 2));
-        const double g_sq = gx * gx + gy * gy + gz * gz;
+        const double g_sq = double(gx) * gx + double(gy) * gy + double(gz) * gz;
         if (g_sq >= 250000.0 && gz > -0.75 * std::sqrt(g_sq)) return std::nullopt;
     }
 
@@ -106,10 +123,27 @@ inline std::optional<Rotation> decode_imu_block(std::uint64_t service, Bytes blo
     if (squared > 1.0002) return std::nullopt;
     const double w = std::sqrt(std::max(0.0, 1.0 - squared));
     const double magnitude = std::sqrt(squared + w*w);
-    return Rotation{service, x/magnitude, y/magnitude, z/magnitude, w/magnitude};
+    ImuFrame frame{};
+    frame.rotation = Rotation{service, x/magnitude, y/magnitude, z/magnitude, w/magnitude};
+    frame.ts1 = u32(block.subspan(2, 4));
+    frame.ts2 = u32(block.subspan(11, 4));
+    for (std::size_t i = 0; i < 3; ++i) {
+        frame.f26[i] = s16(block.subspan(26 + 2 * i, 2));
+        frame.f32[i] = s16(block.subspan(32 + 2 * i, 2));
+        frame.user_accel[i] = s16(block.subspan(38 + 2 * i, 2));
+    }
+    frame.gravity[0] = gx;
+    frame.gravity[1] = gy;
+    frame.gravity[2] = gz;
+    return frame;
 }
 
-inline std::optional<Rotation> decode_report(Bytes data) {
+inline std::optional<Rotation> decode_imu_block(std::uint64_t service, Bytes block) {
+    const auto frame = decode_imu_frame_block(service, block);
+    return frame ? std::optional{frame->rotation} : std::nullopt;
+}
+
+inline std::optional<ImuFrame> decode_imu_report(Bytes data) {
     std::uint64_t service = 0;
     Bytes block;
     while (!data.empty()) {
@@ -118,36 +152,54 @@ inline std::optional<Rotation> decode_report(Bytes data) {
         if (field->number == 1 && field->wire == 0) service = field->value;
         if (field->number == 3 && field->wire == 2) block = field->bytes;
     }
-    return decode_imu_block(service, block);
+    return decode_imu_frame_block(service, block);
 }
 
-inline std::optional<Rotation> decode_compact_report(Bytes data) {
+inline std::optional<ImuFrame> decode_compact_imu_report(Bytes data) {
     // Compact SensorDataWX top-level field 3: 2-byte little-endian service ID
     // followed directly by the 58..128-byte IMU report block (emitted by AirPods
     // Pro 3 alongside active A2DP audio instead of nested field 7).
     if (data.size() < 60 || data.size() > 130) return std::nullopt;
     const std::uint16_t service = static_cast<std::uint16_t>(data[0] | (std::uint16_t(data[1]) << 8));
-    return decode_imu_block(service, data.subspan(2));
+    return decode_imu_frame_block(service, data.subspan(2));
 }
 
-inline std::vector<Rotation> decode(Bytes data) {
+inline std::optional<Rotation> decode_report(Bytes data) {
+    const auto frame = decode_imu_report(data);
+    return frame ? std::optional{frame->rotation} : std::nullopt;
+}
+
+inline std::optional<Rotation> decode_compact_report(Bytes data) {
+    const auto frame = decode_compact_imu_report(data);
+    return frame ? std::optional{frame->rotation} : std::nullopt;
+}
+
+inline std::vector<ImuFrame> decode_imu_frames(Bytes data) {
     if (data.size() < 12 || !std::equal(std::begin(sensor_header), std::end(sensor_header), data.begin()))
         return {};
     const auto size = std::size_t(data[10] | (unsigned(data[11]) << 8));
     if (size > data.size() - 12) return {};
 
-    std::vector<Rotation> samples;
+    std::vector<ImuFrame> samples;
     data = data.subspan(12, size);
     while (!data.empty()) {
         const auto field = read_field(data);
         if (!field) return {};
         if (field->wire != 2) continue;
         if (field->number == 7) {
-            if (const auto sample = decode_report(field->bytes)) samples.push_back(*sample);
+            if (const auto sample = decode_imu_report(field->bytes)) samples.push_back(*sample);
         } else if (field->number == 3) {
-            if (const auto sample = decode_compact_report(field->bytes)) samples.push_back(*sample);
+            if (const auto sample = decode_compact_imu_report(field->bytes)) samples.push_back(*sample);
         }
     }
+    return samples;
+}
+
+inline std::vector<Rotation> decode(Bytes data) {
+    const auto frames = decode_imu_frames(data);
+    std::vector<Rotation> samples;
+    samples.reserve(frames.size());
+    for (const auto& frame : frames) samples.push_back(frame.rotation);
     return samples;
 }
 

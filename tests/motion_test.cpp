@@ -6,6 +6,7 @@
 #include "../src/client_config.hpp"
 #include "../src/client_i18n.hpp"
 #include "../src/head_pose.hpp"
+#include "../src/inertial_6dof.hpp"
 #include "../src/pitch_calibration.hpp"
 #include "../src/sensor_service.hpp"
 #include "../src/yaw_drift.hpp"
@@ -77,6 +78,12 @@ int main() {
               std::abs(decoded[0].z - (-3574.0 / 32768.0)) < 1e-6 &&
               decoded[0].w > 0.5 && decoded[0].w < 0.6,
               "decode compact top-level field-3 SensorDataWX pose report");
+        const auto imu_frames = motion::decode_imu_frames(compact_real);
+        check(imu_frames.size() == 1 &&
+              imu_frames[0].f26[0] == 13 && imu_frames[0].f26[1] == 18 && imu_frames[0].f26[2] == -17 &&
+              imu_frames[0].user_accel[0] == 1 && imu_frames[0].user_accel[1] == 7 && imu_frames[0].user_accel[2] == 2 &&
+              imu_frames[0].gravity[0] == -271 && imu_frames[0].gravity[1] == 943 && imu_frames[0].gravity[2] == 324,
+              "decode full IMU frame fields from compact field-3 report");
 
         auto bad_service = compact_real;
         bad_service[19] = 99;
@@ -691,7 +698,7 @@ int main() {
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
               diag_text.find(L"target=60 Hz") != std::wstring::npos &&
               diag_text.find(L"[sendto_err=10013]") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.3") != std::wstring::npos,
+              diag_text.find(L"PodMotion v0.3.4") != std::wstring::npos,
               "diagnostic summary is pure English ASCII, strips PII, and exposes target rate and UDP error");
         check(diag_text.find(L"ServiceLogTail:") != std::wstring::npos &&
               diag_text.find(L"usb=8087:0026 status=0x180200A prob=10") != std::wstring::npos &&
@@ -792,6 +799,110 @@ int main() {
                   1, 0, false, false, false, false, false, std::nullopt
               }) == UiBackendStatus::stopped,
               "plain stopped service without recovery markers reports stopped");
+    }
+
+    {
+        // Z-axis 6-DOF preset checks: Pitch Link, Lean Latch (pulse state machine), and Hybrid.
+        const auto cal_axes = head_pose::calibrate({0, 0, -1}, {0, -1, 0});
+        const auto ref = head_pose::recenter(cal_axes, {16, 0, 0, 0, 1});
+        inertial_6dof::Estimator est;
+        std::uint32_t ts = 1'000'000;
+        auto make_imu = [&](int ax, int ay, int az, int gx = 0, int gy = 0, int gz = 0) {
+            ts += 78'265;  // 20 ms
+            motion::ImuFrame f{};
+            f.rotation = {16, 0, 0, 0, 1};
+            f.ts1 = ts;
+            f.f26[0] = gx; f.f26[1] = gy; f.f26[2] = gz;
+            f.user_accel[0] = ax; f.user_accel[1] = ay; f.user_accel[2] = az;
+            return f;
+        };
+
+        // 1) Pitch Link: unilateral look-down mapping (+pitch looking up stays strictly 0)
+        for (int i = 0; i < 30; ++i) est.update(inertial_6dof::Mode::pitch_link, ref, make_imu(0, 0, 0), +30.0);
+        check(est.position_cm()[2] == 0.0 && est.position_cm()[0] == 0.0 && est.position_cm()[1] == 0.0,
+              "pitch-link stays strictly 0 cm when looking up");
+        for (int i = 0; i < 30; ++i) est.update(inertial_6dof::Mode::pitch_link, ref, make_imu(0, 0, 0), -10.0);
+        check(est.position_cm()[2] == 0.0,
+              "pitch-link stays 0 cm inside look-down deadzone");
+        for (int i = 0; i < 60; ++i) est.update(inertial_6dof::Mode::pitch_link, ref, make_imu(0, 0, 0), -40.0);
+        check(est.position_cm()[2] < -13.5 && est.position_cm()[2] > -14.5,
+              "pitch-link smoothly reaches -14 cm at -40 deg look-down");
+
+        // 2) Lean Latch: bi-stable pulse state machine
+        est.reset();
+        for (int i = 0; i < 20; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(2, -1, 1), 0.0);
+        check(!est.latched() && est.position_cm()[2] == 0.0,
+              "lean-latch stays idle and zero while stationary");
+
+        // Crisp forward lean pulse (-154 LSB) followed immediately by +40% stronger braking (+215 LSB)
+        for (int i = 0; i < 10; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(-154, 40, -30, 0, 180, 0), -5.0);
+        for (int i = 0; i < 12; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(215, -40, 30, 0, 0, 0), -5.0);
+        check(est.latched(), "forward lean pulse latches and braking cooldown prevents immediate unlatch");
+
+        // Hold still for 1.5 s: glides to -16 cm and holds rock-solid with zero drift
+        for (int i = 0; i < 75; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(2, -1, 1), -5.0);
+        check(est.latched() && est.position_cm()[2] < -15.5 && est.position_cm()[2] > -16.5 &&
+              est.position_cm()[0] == 0.0 && est.position_cm()[1] == 0.0,
+              "lean-latch glides to -16 cm and holds steady without drift");
+
+        // Fast horizontal head turn (150 deg/s yaw -> 1340 LSB) with +220 mg lever-arm accel must NOT unlatch
+        for (int i = 0; i < 20; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(220, 0, 0, 0, 0, 1340), -5.0);
+        check(est.latched(), "yaw turn-gating prevents fast head turns from falsely unlatching");
+
+        // Crisp lean-back pulse (+154 LSB) unlocks cleanly and glides back to exact 0.0 cm
+        for (int i = 0; i < 15; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(2, -1, 1), 0.0);
+        for (int i = 0; i < 10; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(154, 0, 0), 0.0);
+        check(!est.latched(), "lean-back pulse cleanly unlocks lean-latch");
+        for (int i = 0; i < 80; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(2, -1, 1), 0.0);
+        check(std::abs(est.position_cm()[2]) < 0.05, "unlocked lean-latch glides back to exact zero");
+
+        // 3) Hybrid: pitch base (-10 cm) + latched boost (-10 cm) = -20 cm
+        est.reset();
+        for (int i = 0; i < 20; ++i) est.update(inertial_6dof::Mode::hybrid, ref, make_imu(2, -1, 1), -40.0);
+        for (int i = 0; i < 10; ++i) est.update(inertial_6dof::Mode::hybrid, ref, make_imu(-154, 0, 0), -40.0);
+        for (int i = 0; i < 70; ++i) est.update(inertial_6dof::Mode::hybrid, ref, make_imu(2, -1, 1), -40.0);
+        check(est.latched() && est.position_cm()[2] < -19.5 && est.position_cm()[2] > -20.5,
+              "hybrid mode combines pitch base (-10 cm) and lean-latch boost (-10 cm)");
+
+        est.reset();
+        const auto zeroed = est.position_cm();
+        check(!est.latched() && zeroed[0] == 0.0 && zeroed[1] == 0.0 && zeroed[2] == 0.0,
+              "reset clears latch state and position immediately");
+
+        // 4) Duplicate ts1 frames must be skipped (never double-integrated into pulse_vel)
+        est.reset();
+        for (int i = 0; i < 15; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, make_imu(0, 0, 0), 0.0);
+        auto single_impulse = make_imu(-154, 0, 0);
+        // Feed the exact same ts1 15 times: only the first frame integrates (~0.03 m/s), must NOT latch
+        for (int i = 0; i < 15; ++i) est.update(inertial_6dof::Mode::lean_latch, ref, single_impulse, 0.0);
+        check(!est.latched(), "duplicate ts1 frames are skipped without double-integrating");
+
+        // 5) Switching active modes glides smoothly without abruptly snapping z_out_cm to 0
+        est.reset();
+        for (int i = 0; i < 60; ++i) est.update(inertial_6dof::Mode::pitch_link, ref, make_imu(0, 0, 0), -40.0);
+        const double z_before = est.position_cm()[2];
+        est.on_mode_change(inertial_6dof::Mode::hybrid);
+        check(est.position_cm()[2] == z_before && z_before < -13.0,
+              "on_mode_change between active modes preserves z_out_cm for smooth gliding");
+
+        // 6) JSON telemetry includes pos_cm and diagnostics includes lean mode
+        const telemetry::FramePacket json_frame{
+            42, 1234, 16, {0.0, 0.0, -14.25, 12.5, -20.0, 3.0},
+            {16, 0, 0, 0, 1}, {16, 0, 0, 0, 1}, {}
+        };
+        std::array<char, 512> json_buf{};
+        const auto json_len = telemetry::format_json_packet(json_frame, json_buf);
+        const std::string_view json_sv(json_buf.data(), json_len);
+        check(json_len > 0 && json_sv.find("\"pos_cm\":{\"x\":0.00,\"y\":0.00,\"z\":-14.25}") != std::string_view::npos,
+              "JSON telemetry includes pos_cm translation fields");
+
+        app_meta::DiagnosticInput lean_diag{};
+        lean_diag.os_summary = L"Windows 10 x64 (Build 19045.5131)";
+        lean_diag.backend_status = L"running";
+        lean_diag.translation_mode = 3;
+        const auto lean_diag_text = app_meta::build_redacted_diagnostics(lean_diag);
+        check(lean_diag_text.find(L"lean=hybrid") != std::wstring::npos,
+              "redacted diagnostics reports active 6-DOF lean mode");
     }
 
     std::cout << "PodMotion SensorDataWX, UDP JSON telemetry, privacy redaction, and pose checks passed.\n";

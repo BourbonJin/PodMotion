@@ -302,6 +302,25 @@ UsbipAncestry find_usbip_ancestry(DEVINST node) {
     return {};
 }
 
+bool native_bluetooth_driver_active(const std::wstring& instance) {
+    DEVINST node{};
+    if (CM_Locate_DevNodeW(&node, const_cast<wchar_t*>(instance.c_str()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+        return false;
+    wchar_t inf[MAX_PATH]{}, service[128]{};
+    GUID class_guid{};
+    DEVPROPTYPE type = 0;
+    ULONG size = sizeof(class_guid);
+    const bool bluetooth_class =
+        CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_ClassGuid, &type,
+                                 reinterpret_cast<BYTE*>(&class_guid), &size, 0) == CR_SUCCESS &&
+        type == DEVPROP_TYPE_GUID && size == sizeof(class_guid) &&
+        IsEqualGUID(class_guid, GUID_DEVCLASS_BLUETOOTH);
+    return adapter::is_native_bluetooth_driver(
+        devnode_string(node, DEVPKEY_Device_DriverInfPath, inf),
+        devnode_string(node, DEVPKEY_Device_Service, service),
+        bluetooth_class);
+}
+
 bool winusb_devnode_ready(DEVINST device) {
     ULONG status = 0, problem = 0;
     if (CM_Get_DevNode_Status(&status, &problem, device, 0) != CR_SUCCESS) return false;
@@ -740,7 +759,9 @@ public:
             if (!_wcsicmp(current.c_str(), L"winusb.inf")) {
                 reboot_requested = command({L"bind", instance, windows_inf(original).wstring(), section});
             }
-            if (_wcsicmp(driver_inf(instance).c_str(), original.c_str())) {
+            const auto after = driver_inf(instance);
+            const bool exact_original = !_wcsicmp(after.c_str(), original.c_str());
+            if (!exact_original && !native_bluetooth_driver_active(instance)) {
                 status_writer.publish(backend_status::Phase::rollback_failed, "oem-inf-mismatch");
                 throw std::runtime_error("OEM Bluetooth recovery incomplete. Use EmergencyRestoreBluetooth.bat.");
             }
@@ -1099,7 +1120,7 @@ public:
             if (!raw_log) throw std::runtime_error("Cannot open the radio service log");
             TimestampedLogBuf ts_buf(raw_log.rdbuf());
             std::ostream log(&ts_buf);
-            log << "PodMotionRadioService v0.3.3 starting (online_activation="
+            log << "PodMotionRadioService v0.3.4 starting (online_activation="
                 << (try_online_activation ? 1 : 0) << ")\n" << std::flush;
             report(SERVICE_RUNNING);
             try { RadioManager{}.run(events_, log, try_online_activation); }

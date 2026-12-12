@@ -12,7 +12,7 @@
 [Setup]
 AppId={{B48E2A5C-7D1F-49E3-9B6A-3D2C8E40F7A1}
 AppName=PodMotion
-AppVersion=0.3.3
+AppVersion=0.3.4
 DefaultDirName={autopf}\PodMotion
 DisableDirPage=yes
 UsePreviousAppDir=no
@@ -20,7 +20,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
-MinVersion=10.0.22000
+MinVersion=10.0.19041
 OutputDir={#RepoRoot}\build
 OutputBaseFilename=PodMotion-Setup-x64
 SetupIconFile={#RepoRoot}\resources\app.ico

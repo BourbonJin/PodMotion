@@ -13,7 +13,7 @@
 
 namespace app_meta {
 inline constexpr wchar_t product_name[] = L"PodMotion";
-inline constexpr wchar_t version_string[] = L"0.3.3";
+inline constexpr wchar_t version_string[] = L"0.3.4";
 inline constexpr wchar_t window_title[] = L"PodMotion";
 
 inline constexpr wchar_t opentrack_download_url[] =
@@ -40,6 +40,7 @@ struct DiagnosticInput {
     telemetry::UdpConfig udp{};
     unsigned target_rate_hz = 50;
     int udp_error = 0;
+    std::uint8_t translation_mode = 0;
 };
 
 inline std::string redacted_service_log_tail(std::istream& log) {
@@ -106,11 +107,15 @@ inline std::wstring build_redacted_diagnostics(const DiagnosticInput& in, std::i
     (void)in.redacted_address_hint;
     (void)in.raw_device_name;
 
-    wchar_t metrics[224]{};
+    const wchar_t* lean_label = in.translation_mode == 1 ? L"pitch"
+                              : (in.translation_mode == 2 ? L"latch"
+                                 : (in.translation_mode == 3 ? L"hybrid" : L"off"));
+    wchar_t metrics[256]{};
     std::swprintf(metrics, std::size(metrics),
-                  L"%.1f Hz (target=%u Hz) | longest_gap=%lld ms | reconnects=%llu | yaw_bias=%+.3f deg/s",
+                  L"%.1f Hz (target=%u Hz) | lean=%ls | longest_gap=%lld ms | reconnects=%llu | yaw_bias=%+.3f deg/s",
                   std::isfinite(in.fps) ? in.fps : 0.0,
                   in.target_rate_hz ? in.target_rate_hz : 50u,
+                  lean_label,
                   in.longest_gap_ms,
                   static_cast<unsigned long long>(in.reconnects),
                   std::isfinite(in.yaw_drift_deg_s) ? in.yaw_drift_deg_s : 0.0);

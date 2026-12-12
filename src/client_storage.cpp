@@ -219,6 +219,21 @@ std::filesystem::path calibration_path(const std::filesystem::path& data_dir) {
     return candidates[0];
 }
 
+std::wstring format_os_summary(std::wstring_view build, std::optional<std::uint32_t> ubr) {
+    if (build.empty()) return L"Windows x64";
+    std::uint64_t build_num = 0;
+    for (wchar_t ch : build) {
+        if (ch < L'0' || ch > L'9') return L"Windows x64";
+        build_num = build_num * 10u + static_cast<std::uint64_t>(ch - L'0');
+        if (build_num > 10'000'000u) return L"Windows x64";
+    }
+    std::wstring summary = (build_num >= 22000u ? L"Windows 11 x64 (Build " : L"Windows 10 x64 (Build ") +
+                           std::wstring(build);
+    if (ubr) summary += L"." + std::to_wstring(*ubr);
+    summary += L")";
+    return summary;
+}
+
 std::wstring query_os_summary() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
@@ -238,10 +253,7 @@ std::wstring query_os_summary() {
                          type == REG_DWORD;
     RegCloseKey(key);
     if (!ok) return L"Windows x64";
-    std::wstring summary = L"Windows 11 x64 (Build " + std::wstring(build);
-    if (has_ubr) summary += L"." + std::to_wstring(ubr);
-    summary += L")";
-    return summary;
+    return format_os_summary(build, has_ubr ? std::optional<std::uint32_t>(ubr) : std::nullopt);
 }
 
 bool detect_system_dark_mode() {
@@ -278,6 +290,12 @@ bool resolve_english_ui(client_config::UiLanguage lang) {
 client_config::ClientSettings load_settings(const std::filesystem::path& settings_ini) {
     client_config::ClientSettings result;
     result.invert_roll = GetPrivateProfileIntW(L"tracking", L"invert-roll", 1, settings_ini.c_str()) != 0;
+    const UINT mode_raw = GetPrivateProfileIntW(L"tracking", L"translation-mode", 0, settings_ini.c_str());
+    const bool legacy_6dof = GetPrivateProfileIntW(L"tracking", L"inertial-6dof", 0, settings_ini.c_str()) != 0;
+    const auto mode_key = read_ini_string(settings_ini, L"tracking", L"translation-mode");
+    result.translation_mode = mode_key.empty()
+        ? (legacy_6dof ? client_config::TranslationMode::lean_latch : client_config::TranslationMode::off)
+        : client_config::parse_translation_mode(mode_raw, false);
     const bool legacy_100hz = GetPrivateProfileIntW(L"tracking", L"high-refresh-100hz", 0, settings_ini.c_str()) != 0;
     const UINT rate_hz = GetPrivateProfileIntW(L"tracking", L"sample-rate-hz", 0, settings_ini.c_str());
     result.sample_rate = client_config::parse_sample_rate_tier(rate_hz, legacy_100hz);
@@ -354,6 +372,15 @@ std::uint8_t load_device_service(const std::filesystem::path& settings_ini, std:
 
 bool save_invert_roll(const std::filesystem::path& settings_ini, bool invert) {
     const KeyValue kv[]{{L"invert-roll", invert ? L"1" : L"0"}};
+    return atomic_update_ini(settings_ini, L"tracking", kv);
+}
+
+bool save_translation_mode(const std::filesystem::path& settings_ini, client_config::TranslationMode mode) {
+    const auto v = static_cast<unsigned>(mode) <= 3u ? static_cast<unsigned>(mode) : 0u;
+    const KeyValue kv[]{
+        {L"translation-mode", std::to_wstring(v)},
+        {L"inertial-6dof", v != 0u ? L"1" : L"0"},
+    };
     return atomic_update_ini(settings_ini, L"tracking", kv);
 }
 

@@ -96,6 +96,15 @@ int main() {
               client_storage::load_settings(ini).sample_rate == client_config::SampleRateTier::hz_100,
           "100 Hz high refresh toggle round-trips");
     check(client_storage::save_high_refresh_100hz(ini, false), "50 Hz restore saves cleanly");
+    check(client_storage::load_settings(ini).translation_mode == client_config::TranslationMode::off,
+          "translation mode defaults to off");
+    for (const auto mode : {client_config::TranslationMode::pitch_link,
+                            client_config::TranslationMode::lean_latch,
+                            client_config::TranslationMode::hybrid,
+                            client_config::TranslationMode::off}) {
+        check(client_storage::save_translation_mode(ini, mode), "translation mode saves cleanly");
+        check(client_storage::load_settings(ini).translation_mode == mode, "translation mode round-trips");
+    }
 
     // Inject write failures at every intermediate step (0..8) when switching to joystick hotkey.
     for (std::size_t fail_step = 0; fail_step <= 8; ++fail_step) {
@@ -211,6 +220,15 @@ int main() {
           "registry write refusal still reports profile file saved for manual selection");
     check(read_all(profile_path).find("port=5420\r\n") != std::string::npos,
           "PodMotion Head Tracking.ini is updated even when registry write is refused");
+
+    check(client_storage::format_os_summary(L"19045", 5131u) == L"Windows 10 x64 (Build 19045.5131)",
+          "format Windows 10 22H2 OS summary accurately");
+    check(client_storage::format_os_summary(L"22000") == L"Windows 11 x64 (Build 22000)",
+          "format Windows 11 21H2 OS summary without UBR");
+    check(client_storage::format_os_summary(L"26100", 3476u) == L"Windows 11 x64 (Build 26100.3476)",
+          "format Windows 11 24H2 OS summary accurately");
+    check(client_storage::format_os_summary(L"") == L"Windows x64",
+          "fallback cleanly on empty OS build");
 
     std::cout << "Client atomic INI persistence, device retry, and OpenTrack profile checks passed.\n";
     return 0;

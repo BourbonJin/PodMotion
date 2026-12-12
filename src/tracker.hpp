@@ -90,6 +90,7 @@ struct Controls {
     std::atomic_bool recenter{false};
     std::atomic_bool hold_center{false};
     std::atomic_bool compensate_yaw_drift{true};
+    std::atomic<std::uint8_t> translation_mode{0};
     std::atomic<std::uint32_t> sample_interval_us{default_sample_interval_us};
 
     void apply_udp(const telemetry::UdpConfig& cfg) noexcept {

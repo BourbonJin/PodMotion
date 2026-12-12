@@ -1,6 +1,7 @@
 #include "../src/aap_requests.hpp"
 #include "../src/battery.hpp"
 #include "../src/head_pose.hpp"
+#include "../src/inertial_6dof.hpp"
 #include "../src/radio_hci.hpp"
 #include "../src/udp_telemetry.hpp"
 
@@ -101,8 +102,17 @@ std::vector<std::vector<std::uint8_t>> build_corpus() {
     urb[34] = 0xff;
     urb[35] = 0xff;
 
+    const std::vector<std::uint8_t> compact_pose{
+        0x04,0x00,0x04,0x00,0x17,0x00,0x00,0x00,0x10,0x00,0x43,0x00,
+        0x08,0x87,0x46,0x10,0x03,0x1a,0x3c,0x10,0x00,
+        0x01,0xc0,0x18,0x62,0xc2,0xa9,0x08,0x00,0x00,0x03,0x00,0x43,0x11,0xe2,0x53,0x23,0x00,0x00,0x00,0x00,
+        0xcb,0x98,0x3b,0xf6,0x0a,0xf2,0x0d,0x00,0x12,0x00,0xef,0xff,0x57,0x85,0x03,0xcd,0x63,0x04,
+        0x01,0x00,0x07,0x00,0x02,0x00,0xf1,0xfe,0xaf,0x03,0x44,0x01,0x21,0x14,0xc8,0x38,0xf5,0x8c,0x00,0x00
+    };
+
     return {
         pose,
+        compact_pose,
         battery,
         motion::service_request(16, 20'000, 1),
         std::vector<std::uint8_t>(aap::hello.begin(), aap::hello.end()),
@@ -168,14 +178,24 @@ int main(int argc, char** argv) {
 
     radio::HciMux mux;
     airpods::BatteryLevels battery{};
+    const auto fuzz_axes = head_pose::calibrate({0, 0, -1}, {0, -1, 0});
+    const auto fuzz_ref = head_pose::recenter(fuzz_axes, {16, 0, 0, 0, 1});
+    inertial_6dof::Estimator lean_est;
 
     for (std::size_t i = 0; i < iterations; ++i) {
         const auto data = (i % 8 == 0) ? std::vector<std::uint8_t>{} : mutate(corpus[rng.index(corpus.size())], rng);
         const std::span<const std::uint8_t> bytes(data);
 
-        for (const auto& q : motion::decode(bytes)) {
+        for (const auto& imu : motion::decode_imu_frames(bytes)) {
+            const auto& q = imu.rotation;
             const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
             check(std::isfinite(norm) && std::abs(norm - 1.0) < 1e-6, "decoded quaternion is normalized");
+            const auto mode = static_cast<inertial_6dof::Mode>(i & 3u);
+            const auto ot = head_pose::opentrack(fuzz_ref, q);
+            const auto pos = lean_est.update(mode, fuzz_ref, imu, ot[4], 0.02);
+            check(std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]) &&
+                  pos[0] == 0.0 && pos[1] == 0.0 && pos[2] <= 0.0 && pos[2] >= -25.0,
+                  "6-DOF Z-axis estimator stays finite and within physical bounds");
         }
 
         (void)airpods::update_battery(bytes, battery);

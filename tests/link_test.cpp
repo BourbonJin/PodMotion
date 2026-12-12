@@ -199,5 +199,20 @@ int main() {
               "listener callbacks and frame counters match expected totals");
     }
 
+    {
+        check(adapter::is_native_bluetooth_driver(L"oem287.inf", L"BTHUSB", true),
+              "accept upgraded Windows Update OEM Bluetooth driver during recovery");
+        check(adapter::is_native_bluetooth_driver(L"bth.inf", L"bthusb", true),
+              "accept inbox Windows Bluetooth driver during recovery");
+        check(!adapter::is_native_bluetooth_driver(L"winusb.inf", L"WINUSB", false),
+              "reject WinUSB as native Bluetooth driver");
+        check(!adapter::is_native_bluetooth_driver(L"oem287.inf", L"WINUSB", true),
+              "reject non-BTHUSB service even with OEM INF");
+        check(!adapter::is_native_bluetooth_driver(L"oem287.inf", L"BTHUSB", false),
+              "reject non-Bluetooth class GUID");
+        check(!adapter::is_native_bluetooth_driver(L"oem.inf", L"BTHUSB", true),
+              "reject malformed OEM INF without numeric suffix");
+    }
+
     std::cout << "Concurrent Link and adapter policy checks passed.\n";
 }

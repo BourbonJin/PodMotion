@@ -85,6 +85,10 @@ enum class ActionId : int {
     rate_60hz,
     rate_100hz,
     toggle_invert_roll,
+    lean_off,
+    lean_pitch,
+    lean_latch,
+    lean_hybrid,
     toggle_sound,
     toggle_autostart,
     toggle_close_to_tray,
@@ -293,6 +297,9 @@ public:
         logon_enabled_ = client_storage::is_run_at_logon_enabled(exe_path_);
 
         controls_.invert_roll.store(settings_.invert_roll, std::memory_order_relaxed);
+        controls_.translation_mode.store(
+            static_cast<std::uint8_t>(settings_.translation_mode),
+            std::memory_order_relaxed);
         controls_.sample_interval_us.store(
             client_config::sample_rate_interval_us(settings_.sample_rate),
             std::memory_order_relaxed);
@@ -798,6 +805,7 @@ private:
         const int first_tab = static_cast<int>(ActionId::tab_monitor);
         const int first_mode = static_cast<int>(ActionId::mode_binary);
         const int first_rate = static_cast<int>(ActionId::rate_50hz);
+        const int first_lean = static_cast<int>(ActionId::lean_off);
         if (id >= first_tab && id < first_tab + 3) {
             switch_tab(static_cast<NavTab>((id - first_tab + (backward ? 2 : 1)) % 3));
             return true;
@@ -809,6 +817,11 @@ private:
         }
         if (id >= first_rate && id < first_rate + 3 && !calibrating_) {
             set_action_focus(static_cast<ActionId>(first_rate + (id - first_rate + (backward ? 2 : 1)) % 3));
+            activate_focused_action();
+            return true;
+        }
+        if (id >= first_lean && id < first_lean + 4 && !calibrating_) {
+            set_action_focus(static_cast<ActionId>(first_lean + (id - first_lean + (backward ? 3 : 1)) % 4));
             activate_focused_action();
             return true;
         }
@@ -966,6 +979,19 @@ private:
         invalidate_window();
     }
 
+    void set_translation_mode(client_config::TranslationMode mode) {
+        if (calibrating_ || settings_.translation_mode == mode) return;
+        if (!client_storage::save_translation_mode(settings_path_, mode)) {
+            system_note_ = tr().mode_save_err;
+            invalidate_window();
+            return;
+        }
+        settings_.translation_mode = mode;
+        controls_.translation_mode.store(static_cast<std::uint8_t>(mode), std::memory_order_relaxed);
+        system_note_.clear();
+        invalidate_window();
+    }
+
     void toggle_language() {
         english_ = !english_;
         english_atomic_.store(english_, std::memory_order_relaxed);
@@ -1096,6 +1122,18 @@ private:
                 client_storage::save_invert_roll(settings_path_, settings_.invert_roll);
                 invalidate_window();
                 break;
+            case ActionId::lean_off:
+                set_translation_mode(client_config::TranslationMode::off);
+                break;
+            case ActionId::lean_pitch:
+                set_translation_mode(client_config::TranslationMode::pitch_link);
+                break;
+            case ActionId::lean_latch:
+                set_translation_mode(client_config::TranslationMode::lean_latch);
+                break;
+            case ActionId::lean_hybrid:
+                set_translation_mode(client_config::TranslationMode::hybrid);
+                break;
             case ActionId::toggle_sound:
                 settings_.recenter_sound = !settings_.recenter_sound;
                 client_storage::save_recenter_sound(settings_path_, settings_.recenter_sound);
@@ -1218,6 +1256,7 @@ private:
             last_update_.rate, static_cast<long long>(last_update_.longest_gap.count()),
             reconnects_, last_update_.yaw_drift_rate, settings_.udp,
             static_cast<unsigned>(settings_.sample_rate), last_update_.udp_error,
+            static_cast<std::uint8_t>(settings_.translation_mode),
         }, service_log ? &service_log : nullptr);
     }
 
@@ -2257,34 +2296,34 @@ private:
 
     void paint_prefs_tab() {
         const auto& s = tr();
-        d2d_.text(s.prefs_pose_section, d2d_.fmt_label(), 20.0f, 54.0f, 260.0f, 20.0f, pal_.text_primary);
-        d2d_.panel(20.0f, 78.0f, 500.0f, 168.0f, 8.0f, pal_.surface_1, pal_.hairline);
-        d2d_.text(s.label_recenter_hotkey, d2d_.fmt_label(), 36.0f, 80.0f, 180.0f, 26.0f, pal_.text_primary);
+        d2d_.text(s.prefs_pose_section, d2d_.fmt_label(), 20.0f, 50.0f, 260.0f, 18.0f, pal_.text_primary);
+        d2d_.panel(20.0f, 70.0f, 500.0f, 181.0f, 8.0f, pal_.surface_1, pal_.hairline);
+        d2d_.text(s.label_recenter_hotkey, d2d_.fmt_label(), 36.0f, 72.0f, 180.0f, 24.0f, pal_.text_primary);
         const auto hotkey_color = hotkey_error_ ? pal_.status_warn : pal_.text_secondary;
         d2d_.text(hotkey_note_.empty() ? std::wstring_view(s.hotkey_default_hint) : std::wstring_view(hotkey_note_),
-                  d2d_.fmt_caption(), 36.0f, 108.0f, 468.0f, 20.0f, hotkey_color);
-        add_zone(ActionId::capture_hotkey, 288.0f, 83.0f, 216.0f, 25.0f, !calibrating_);
+                  d2d_.fmt_caption(), 36.0f, 96.0f, 468.0f, 20.0f, hotkey_color);
+        add_zone(ActionId::capture_hotkey, 288.0f, 74.0f, 216.0f, 24.0f, !calibrating_);
         const bool hotkey_hover = !calibrating_ && (hover_id_ == ActionId::capture_hotkey || press_id_ == ActionId::capture_hotkey);
-        d2d_.panel(288.0f, 83.0f, 216.0f, 25.0f, 5.0f,
+        d2d_.panel(288.0f, 74.0f, 216.0f, 24.0f, 5.0f,
                    capturing_hotkey_ ? pal_.accent_muted : (hotkey_hover ? pal_.surface_hover : pal_.surface_2),
                    capturing_hotkey_ ? pal_.accent : pal_.hairline_strong);
         const auto hotkey_label = capturing_hotkey_
             ? (std::wstring(s.hotkey_capturing_prefix) + current_hotkey_label())
             : (current_hotkey_label() + s.hotkey_change_suffix);
-        d2d_.text(hotkey_label, d2d_.fmt_caption(), 294.0f, 83.0f, 204.0f, 25.0f,
+        d2d_.text(hotkey_label, d2d_.fmt_caption(), 294.0f, 74.0f, 204.0f, 24.0f,
                   calibrating_ ? pal_.text_disabled : pal_.text_primary, Align::center, false, true);
-        d2d_.hline(36.0f, 504.0f, 132.0f, pal_.hairline);
+        d2d_.hline(36.0f, 504.0f, 118.0f, pal_.hairline);
 
         const wchar_t* rate_desc = settings_.sample_rate == client_config::SampleRateTier::hz_100
             ? s.pref_rate_100_desc
             : (settings_.sample_rate == client_config::SampleRateTier::hz_60
                    ? s.pref_rate_60_desc
                    : s.pref_rate_50_desc);
-        d2d_.text(s.pref_sample_rate, d2d_.fmt_label(), 36.0f, 132.0f, 102.0f, 38.0f, pal_.text_primary);
-        d2d_.text(rate_desc, d2d_.fmt_caption(), 142.0f, 132.0f, 190.0f, 38.0f,
+        d2d_.text(s.pref_sample_rate, d2d_.fmt_label(), 36.0f, 118.0f, 102.0f, 34.0f, pal_.text_primary);
+        d2d_.text(rate_desc, d2d_.fmt_caption(), 142.0f, 118.0f, 190.0f, 34.0f,
                   pal_.text_secondary, Align::left, false, true);
         {
-            constexpr float rx = 338.0f, ry = 138.0f, rw = 166.0f, rh = 26.0f;
+            constexpr float rx = 338.0f, ry = 122.0f, rw = 166.0f, rh = 26.0f;
             d2d_.panel(rx, ry, rw, rh, 5.5f, pal_.surface_2, pal_.hairline);
             constexpr std::array<const wchar_t*, 3> rate_labels{L"50 Hz", L"60 Hz", L"100 Hz"};
             constexpr std::array<ActionId, 3> rate_ids{
@@ -2309,31 +2348,68 @@ private:
                 d2d_.text(rate_labels[i], d2d_.fmt_mono_xs(), sx, ry + 2.0f, seg_w, rh - 4.0f, fg, Align::center);
             }
         }
-        d2d_.hline(36.0f, 504.0f, 170.0f, pal_.hairline);
-        draw_preference_switch(ActionId::toggle_invert_roll, 170.0f, s.pref_invert_roll, s.pref_invert_roll_desc,
-                               settings_.invert_roll, !calibrating_);
-        d2d_.hline(36.0f, 504.0f, 208.0f, pal_.hairline);
-        draw_preference_switch(ActionId::toggle_sound, 208.0f, s.pref_chime, s.pref_chime_desc,
-                               settings_.recenter_sound);
+        d2d_.hline(36.0f, 504.0f, 152.0f, pal_.hairline);
+        draw_preference_switch(ActionId::toggle_invert_roll, 152.0f, s.pref_invert_roll, s.pref_invert_roll_desc,
+                               settings_.invert_roll, !calibrating_, 33.0f);
+        d2d_.hline(36.0f, 504.0f, 185.0f, pal_.hairline);
+        const wchar_t* lean_desc =
+            settings_.translation_mode == client_config::TranslationMode::pitch_link ? s.pref_lean_pitch_desc
+            : (settings_.translation_mode == client_config::TranslationMode::lean_latch ? s.pref_lean_latch_desc
+               : (settings_.translation_mode == client_config::TranslationMode::hybrid ? s.pref_lean_hybrid_desc
+                  : s.pref_lean_off_desc));
+        d2d_.text(s.pref_lean_z, d2d_.fmt_label(), 36.0f, 185.0f, 102.0f, 33.0f, pal_.text_primary);
+        d2d_.text(lean_desc, d2d_.fmt_caption(), 142.0f, 185.0f, 146.0f, 33.0f,
+                  pal_.text_secondary, Align::left, false, true);
+        {
+            constexpr float lx = 294.0f, ly = 188.5f, lw = 210.0f, lh = 26.0f;
+            d2d_.panel(lx, ly, lw, lh, 5.5f, pal_.surface_2, pal_.hairline);
+            const std::array<const wchar_t*, 4> lean_labels{
+                s.pref_lean_off, s.pref_lean_pitch, s.pref_lean_latch, s.pref_lean_hybrid};
+            constexpr std::array<ActionId, 4> lean_ids{
+                ActionId::lean_off, ActionId::lean_pitch, ActionId::lean_latch, ActionId::lean_hybrid};
+            constexpr std::array<client_config::TranslationMode, 4> lean_modes{
+                client_config::TranslationMode::off,
+                client_config::TranslationMode::pitch_link,
+                client_config::TranslationMode::lean_latch,
+                client_config::TranslationMode::hybrid};
+            constexpr float seg_w = (lw - 4.0f) / 4.0f;
+            for (std::size_t i = 0; i < lean_labels.size(); ++i) {
+                const float sx = lx + 2.0f + seg_w * static_cast<float>(i);
+                add_zone(lean_ids[i], sx, ly + 2.0f, seg_w, lh - 4.0f, !calibrating_);
+                const bool selected = settings_.translation_mode == lean_modes[i];
+                if (selected) {
+                    d2d_.panel(sx, ly + 2.0f, seg_w, lh - 4.0f, 4.5f, pal_.surface_1, pal_.hairline_strong);
+                } else if (!calibrating_ && (hover_id_ == lean_ids[i] || press_id_ == lean_ids[i])) {
+                    d2d_.fill_rect(sx, ly + 2.0f, seg_w, lh - 4.0f, 4.5f, pal_.surface_hover);
+                }
+                const Color fg = !calibrating_
+                    ? (selected ? pal_.text_primary : pal_.text_secondary)
+                    : pal_.text_disabled;
+                d2d_.text(lean_labels[i], d2d_.fmt_caption(), sx, ly + 2.0f, seg_w, lh - 4.0f, fg, Align::center);
+            }
+        }
+        d2d_.hline(36.0f, 504.0f, 218.0f, pal_.hairline);
+        draw_preference_switch(ActionId::toggle_sound, 218.0f, s.pref_chime, s.pref_chime_desc,
+                               settings_.recenter_sound, true, 33.0f);
 
-        d2d_.text(s.prefs_window_section, d2d_.fmt_label(), 20.0f, 254.0f, 260.0f, 20.0f, pal_.text_primary);
-        d2d_.panel(20.0f, 278.0f, 500.0f, 118.0f, 8.0f, pal_.surface_1, pal_.hairline);
+        d2d_.text(s.prefs_window_section, d2d_.fmt_label(), 20.0f, 258.0f, 260.0f, 18.0f, pal_.text_primary);
+        d2d_.panel(20.0f, 278.0f, 500.0f, 110.0f, 8.0f, pal_.surface_1, pal_.hairline);
         draw_preference_switch(ActionId::toggle_close_to_tray, 278.0f, s.pref_close_tray,
                                settings_.close_to_tray ? s.pref_close_tray_on_desc : s.pref_close_tray_off_desc,
-                               settings_.close_to_tray);
-        d2d_.hline(36.0f, 504.0f, 316.0f, pal_.hairline);
-        draw_preference_switch(ActionId::toggle_autostart, 316.0f, s.pref_autostart, s.pref_autostart_desc,
-                               logon_enabled_);
-        d2d_.hline(36.0f, 504.0f, 354.0f, pal_.hairline);
+                               settings_.close_to_tray, true, 34.0f);
+        d2d_.hline(36.0f, 504.0f, 312.0f, pal_.hairline);
+        draw_preference_switch(ActionId::toggle_autostart, 312.0f, s.pref_autostart, s.pref_autostart_desc,
+                               logon_enabled_, true, 34.0f);
+        d2d_.hline(36.0f, 504.0f, 346.0f, pal_.hairline);
 
-        d2d_.text(s.label_diagnostics, d2d_.fmt_label(), 36.0f, 354.0f, 102.0f, 42.0f, pal_.text_primary);
+        d2d_.text(s.label_diagnostics, d2d_.fmt_label(), 36.0f, 346.0f, 102.0f, 42.0f, pal_.text_primary);
         d2d_.text(L"v" + std::wstring(app_meta::version_string) + L" · MIT",
-                  d2d_.fmt_mono_xs(), 140.0f, 354.0f, 112.0f, 42.0f, pal_.text_secondary);
-        draw_icon_chip_button(ActionId::copy_diagnostics, 264.0f, 362.0f, 134.0f, 26.0f,
+                  d2d_.fmt_mono_xs(), 140.0f, 346.0f, 112.0f, 42.0f, pal_.text_secondary);
+        draw_icon_chip_button(ActionId::copy_diagnostics, 264.0f, 354.0f, 134.0f, 26.0f,
                               Icon::copy, copied_diag_ ? s.btn_copied_short : s.btn_copy_diagnostics, copied_diag_);
-        draw_icon_chip_button(ActionId::open_data_dir, 406.0f, 362.0f, 98.0f, 26.0f,
+        draw_icon_chip_button(ActionId::open_data_dir, 406.0f, 354.0f, 98.0f, 26.0f,
                               Icon::external, s.btn_config_dir);
-        d2d_.text(system_note_, d2d_.fmt_caption(), 20.0f, 404.0f, 500.0f, 18.0f, pal_.status_warn);
+        d2d_.text(system_note_, d2d_.fmt_caption(), 20.0f, 396.0f, 500.0f, 18.0f, pal_.status_warn);
     }
 
     void paint_scene() {

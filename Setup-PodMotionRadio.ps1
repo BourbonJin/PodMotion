@@ -623,6 +623,15 @@ function Wait-OriginalAdapter([string]$Instance, [bool]$RebootRequested = $false
     throw 'The OEM driver is selected but the physical Bluetooth adapter is not ready. Reconnect it or restart Windows and retry recovery.'
 }
 
+function Test-NativeBluetoothDriver([string]$Instance) {
+    $inf = Get-DeviceProperty $Instance 'DriverInfPath'
+    $service = Get-DeviceProperty $Instance 'Service'
+    $classGuid = Get-DeviceProperty $Instance 'ClassGuid'
+    return ($inf -match '^(oem\d+|bth)\.inf$') -and
+           ($service -eq 'BTHUSB') -and
+           ($classGuid -eq '{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}')
+}
+
 function Restore-Adapter($State) {
     if (!$State.Instance) { return 'Ready' }
     if ($State.Instance -notmatch $usbInstancePattern -or $State.Original -notmatch '^(oem\d+|bth)\.inf$') {
@@ -634,13 +643,16 @@ function Restore-Adapter($State) {
     $inf = Join-Path $infDirectory $State.Original
     $rebootRequested = $false
     if ($State.Original -eq 'bth.inf') {
-        if ($actual -eq 'bth.inf') { return (Wait-OriginalAdapter $State.Instance) }
+        if ($actual -eq 'bth.inf' -or ($actual -ne 'winusb.inf' -and (Test-NativeBluetoothDriver $State.Instance))) {
+            return (Wait-OriginalAdapter $State.Instance)
+        }
         if ($actual -ne 'winusb.inf' -and $actual) { throw "An unrelated driver is active for this device: $actual." }
         if (!(Test-OriginalDriverSource $State)) { throw 'The inbox Bluetooth INF or its recorded section is unavailable.' }
         & $driverTool bind $State.Instance $inf $State.DriverSection | Out-Host
         if ($LASTEXITCODE -notin 0,3010) { throw 'Inbox Bluetooth driver recovery failed.' }
         $rebootRequested = ($LASTEXITCODE -eq 3010)
-        if ((Get-DeviceProperty $State.Instance 'DriverInfPath') -ne 'bth.inf') {
+        $after = Get-DeviceProperty $State.Instance 'DriverInfPath'
+        if ($after -ne 'bth.inf' -and !(Test-NativeBluetoothDriver $State.Instance)) {
             throw 'The inbox Bluetooth driver was not selected after recovery.'
         }
         return (Wait-OriginalAdapter $State.Instance $rebootRequested)
@@ -648,6 +660,9 @@ function Restore-Adapter($State) {
     if ($State.InfSHA256) {
         if ($actual -match '^oem\d+\.inf$' -and
             (Get-FileHash -LiteralPath (Join-Path $infDirectory $actual)).Hash -eq $State.InfSHA256) {
+            return (Wait-OriginalAdapter $State.Instance $false)
+        }
+        if ($actual -ne 'winusb.inf' -and (Test-NativeBluetoothDriver $State.Instance)) {
             return (Wait-OriginalAdapter $State.Instance $false)
         }
         if ($actual -ne 'winusb.inf' -and $actual) { throw "An unrelated driver is active for this device: $actual." }
@@ -664,8 +679,15 @@ function Restore-Adapter($State) {
         if ($LASTEXITCODE -notin 0,3010) { throw 'OEM driver recovery did not complete. Check the output and retry after any requested restart.' }
         $rebootRequested = ($LASTEXITCODE -eq 3010)
         $actual = Get-DeviceProperty $State.Instance 'DriverInfPath'
-        if ($actual -notmatch '^oem\d+\.inf$') { throw "Expected the original OEM driver, found $actual." }
-        Confirm-PinnedFile (Join-Path $infDirectory $actual) $State.InfSHA256
+        if ($actual -notmatch '^oem\d+\.inf$') {
+            if (Test-NativeBluetoothDriver $State.Instance) { return (Wait-OriginalAdapter $State.Instance $rebootRequested) }
+            throw "Expected the original OEM driver, found $actual."
+        }
+        if ((Get-FileHash -LiteralPath (Join-Path $infDirectory $actual)).Hash -ne $State.InfSHA256) {
+            if (!(Test-NativeBluetoothDriver $State.Instance)) {
+                Confirm-PinnedFile (Join-Path $infDirectory $actual) $State.InfSHA256
+            }
+        }
     } else {
         if ($actual -eq 'winusb.inf') {
             & $driverTool restore $State.Instance
@@ -673,7 +695,9 @@ function Restore-Adapter($State) {
             $rebootRequested = ($LASTEXITCODE -eq 3010)
             $actual = Get-DeviceProperty $State.Instance 'DriverInfPath'
         }
-        if ($actual -ne $State.Original) { throw "Expected $($State.Original), found $actual." }
+        if ($actual -ne $State.Original -and !(Test-NativeBluetoothDriver $State.Instance)) {
+            throw "Expected $($State.Original), found $actual."
+        }
     }
     return (Wait-OriginalAdapter $State.Instance $rebootRequested)
 }

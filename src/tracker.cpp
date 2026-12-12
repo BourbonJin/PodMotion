@@ -13,6 +13,7 @@
 #include <limits>
 
 #include "aap_requests.hpp"
+#include "inertial_6dof.hpp"
 #include "radio_pipe.hpp"
 #include "sensor_service.hpp"
 #include "tracker.hpp"
@@ -298,6 +299,8 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
     std::optional<head_pose::Reference> center;
     std::optional<head_pose::Reference> preview_center;
     head_pose::YawDriftCompensator yaw_drift;
+    inertial_6dof::Estimator translation_6dof;
+    inertial_6dof::Mode last_translation_mode = inertial_6dof::Mode::off;
     auto previous_at = now;
     auto service_attempt_at = now;
     bool nudged_service = false;
@@ -325,9 +328,18 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
         // but emit only the freshest frame per packet over UDP so microsecond packet bursts
         // never distort downstream OpenTrack Accela velocity derivatives.
         const auto batch_now = Clock::now();
-        std::optional<motion::Rotation> latest_q;
+        const std::uint8_t raw_mode = controls ? controls->translation_mode.load(std::memory_order_relaxed) : 0u;
+        const auto translation_mode = raw_mode <= 3u
+            ? static_cast<inertial_6dof::Mode>(raw_mode)
+            : inertial_6dof::Mode::off;
+        if (translation_mode != last_translation_mode) {
+            translation_6dof.on_mode_change(translation_mode);
+            last_translation_mode = translation_mode;
+        }
+        std::optional<motion::ImuFrame> latest_frame;
         SampleFeedback latest_feedback{};
-        for (const auto& candidate : motion::decode(packet)) {
+        for (const auto& imu : motion::decode_imu_frames(packet)) {
+            const auto& candidate = imu.rotation;
             if (!probe.accept_frame(static_cast<std::uint8_t>(candidate.service))) continue;
             update.service = probe.current();
             if (!continuity.accept(candidate, batch_now)) continue;
@@ -337,13 +349,18 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
                 center.reset();
                 was_holding_center = false;
                 neutral_hold.reset();
+                translation_6dof.reset();
+            } else if (translation_mode != inertial_6dof::Mode::off && center) {
+                const double fallback_dt = std::max(0.005, stream.interval_us() * 1e-6);
+                const auto ot_rot = head_pose::opentrack(*center, candidate);
+                translation_6dof.update(translation_mode, *center, imu, ot_rot[4], fallback_dt);
             }
-            latest_q = candidate;
+            latest_frame = imu;
             latest_feedback = fb;
         }
 
-        if (latest_q) {
-            const auto& q = *latest_q;
+        if (latest_frame) {
+            const auto& q = latest_frame->rotation;
             now = batch_now;
             if (!update.first_frame) update.first_frame = now;
             if (update.last_frame) update.longest_gap = std::max(update.longest_gap,
@@ -375,11 +392,18 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
                 if (!neutral_output && (!center || recentering)) {
                     center = head_pose::recenter(axes, q);
                     yaw_drift.on_recenter();
+                    translation_6dof.reset();
                 }
                 if (!neutral_output) preview_center = center;
 
                 const bool invert_roll = controls && controls->invert_roll.load(std::memory_order_relaxed);
                 update.pose = neutral_output || recentering ? std::array<double, 6>{} : head_pose::opentrack(*center, q);
+                if (!neutral_output && !recentering && translation_mode != inertial_6dof::Mode::off) {
+                    const auto pos_cm = translation_6dof.position_cm();
+                    update.pose[0] = pos_cm[0];
+                    update.pose[1] = pos_cm[1];
+                    update.pose[2] = pos_cm[2];
+                }
                 if (!neutral_output && !recentering && (!controls || controls->compensate_yaw_drift.load(std::memory_order_relaxed))) {
                     update.pose[3] = yaw_drift.apply(q, update.pose[3], update.pose[4], update.pose[5], now);
                     update.yaw_drift_rate = yaw_drift.bias_rate_deg_s();

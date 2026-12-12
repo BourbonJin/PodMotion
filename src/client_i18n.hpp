@@ -197,6 +197,15 @@ struct Strings {
     const wchar_t* pref_rate_100_desc;
     const wchar_t* pref_invert_roll;
     const wchar_t* pref_invert_roll_desc;
+    const wchar_t* pref_lean_z;
+    const wchar_t* pref_lean_off;
+    const wchar_t* pref_lean_pitch;
+    const wchar_t* pref_lean_latch;
+    const wchar_t* pref_lean_hybrid;
+    const wchar_t* pref_lean_off_desc;
+    const wchar_t* pref_lean_pitch_desc;
+    const wchar_t* pref_lean_latch_desc;
+    const wchar_t* pref_lean_hybrid_desc;
     const wchar_t* pref_chime;
     const wchar_t* pref_chime_desc;
     const wchar_t* prefs_window_section;
@@ -315,6 +324,8 @@ inline constexpr Strings zh_cn_strings{
     L"回中快捷键已保存。",
     L"采样率", L"默认稳态档 · 20 ms", L"均衡高刷 (~67 Hz)", L"极限档 · 音频同传易攒包",
     L"侧倾轴反向", L"反转左右倾角的输出方向",
+    L"6-DOF 探身", L"关闭", L"俯仰", L"锁存", L"混合",
+    L"仅 3-DOF 旋转", L"低头看仪表自动拉近", L"前倾锁存 · 后仰归零", L"低头拉近 + 前倾增程",
     L"回中提示音", L"回中时播放提示音",
     L"窗口与系统",
     L"关闭窗口时驻留托盘",
@@ -428,6 +439,8 @@ inline constexpr Strings en_us_strings{
     L"Recenter shortcut saved.",
     L"Sample Rate", L"Default steady · 20 ms", L"Balanced (~67 Hz)", L"Max · May batch w/ audio",
     L"Invert Roll Axis", L"Reverse left/right head tilt output",
+    L"6-DOF Lean", L"Off", L"Pitch", L"Latch", L"Hybrid",
+    L"3-DOF rotation only", L"Look down to lean in", L"Lean locks · back resets", L"Pitch base + lean boost",
     L"Recenter Chime", L"Play a subtle tone on recenter",
     L"Window & System",
     L"Close to System Tray",

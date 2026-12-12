@@ -4,6 +4,18 @@
 
 ---
 
+## 0.3.4 — Windows 10 Support, OEM Recovery Hardening & Z-Axis 6-DOF Lean Presets (2026-12-12)
+
+- **Windows 10 x64 (2004 / 22H2+, Build 19041+) Support**:
+  - Lowered the installer minimum version from `10.0.22000` to `10.0.19041` (matching `usbip-win2 0.9.8.1` and `app.manifest` requirements; community-tested on Windows 10, hardware-verified on Windows 11).
+  - Updated redacted diagnostics (`Copy Diagnostics`) to accurately distinguish `Windows 10 x64` vs. `Windows 11 x64` by OS build number and report the active 6-DOF lean mode (`lean=off|pitch|latch|hybrid`).
+- **Fixed OEM Bluetooth Recovery After Windows Update Driver Upgrades (`oem-inf-mismatch`)**:
+  - Added strict native Windows Bluetooth driver verification (`ClassGuid == Bluetooth`, `Service == BTHUSB`, `oem*.inf` or `bth.inf`, rejecting `winusb.inf`) in `PodMotionRadioService.exe` and `Setup-PodMotionRadio.ps1`.
+  - Prevents rollback and `EmergencyRestore` / `Uninstall` from falsely failing with `oem-inf-mismatch` when Windows Update upgrades the OEM Bluetooth package (e.g., `oem218.inf` -> `oem287.inf`).
+- **Z-Axis 6-DOF Cockpit Lean Presets (Default Off) & JSON `pos_cm` Telemetry**:
+  - Added a 4-mode Z-axis lean selector (**Off / Pitch / Latch / Hybrid**) in **Preferences** (default **Off**, zero change to 3-DOF users): unilateral look-down pitch lean, bi-stable forward/back pulse latch with yaw/roll turn gating and braking-lobe cooldown, and hybrid pitch + latch boost, with duplicate `ts1` frame rejection and smooth mode transitions.
+  - Added backward-compatible `"pos_cm":{"x":...,"y":...,"z":...}` to JSON UDP telemetry (`127.0.0.1:4243`) and `PodMotionProbe.exe imu-csv` capture support.
+
 ## 0.3.3 — BSOD Hotfix (`0x4E/0x9A`), Active-Audio Pose Decoding & Relay Latency Fix (2026-12-09)
 
 - **Mitigated `PFN_LIST_CORRUPT` (`0x4E`, param 1 `0x9A`) Kernel Crash Under Concurrent Audio + Head-Tracking Load**:

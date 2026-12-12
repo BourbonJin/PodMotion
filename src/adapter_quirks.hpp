@@ -99,6 +99,20 @@ constexpr bool has_blocked_usb_class(std::span<const std::wstring_view> compatib
     return false;
 }
 
+constexpr bool is_oem_or_inbox_bluetooth_inf(std::wstring_view inf) {
+    if (iequals_ascii(inf, L"bth.inf")) return true;
+    if (inf.size() <= 7 || !istarts_with_ascii(inf, L"oem") || !iequals_ascii(inf.substr(inf.size() - 4), L".inf"))
+        return false;
+    for (std::size_t i = 3; i < inf.size() - 4; ++i) {
+        if (inf[i] < L'0' || inf[i] > L'9') return false;
+    }
+    return true;
+}
+
+constexpr bool is_native_bluetooth_driver(std::wstring_view inf, std::wstring_view service, bool bluetooth_class) {
+    return bluetooth_class && is_oem_or_inbox_bluetooth_inf(inf) && iequals_ascii(service, L"BTHUSB");
+}
+
 constexpr bool can_bind_winusb(std::wstring_view instance, bool bluetooth_class,
                                std::span<const std::wstring_view> compatible_ids,
                                bool virtual_usbip_parent) {

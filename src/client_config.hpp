@@ -34,6 +34,21 @@ enum class SampleRateTier : std::uint8_t {
     hz_100 = 100,
 };
 
+enum class TranslationMode : std::uint8_t {
+    off = 0,
+    pitch_link = 1,
+    lean_latch = 2,
+    hybrid = 3,
+};
+
+inline constexpr TranslationMode parse_translation_mode(std::uint32_t raw, bool legacy_6dof = false) noexcept {
+    if (raw == 1) return TranslationMode::pitch_link;
+    if (raw == 2) return TranslationMode::lean_latch;
+    if (raw == 3) return TranslationMode::hybrid;
+    if (raw == 0) return legacy_6dof ? TranslationMode::lean_latch : TranslationMode::off;
+    return TranslationMode::off;
+}
+
 inline constexpr std::uint32_t sample_rate_interval_us(SampleRateTier tier) noexcept {
     switch (tier) {
         case SampleRateTier::hz_60: return 16'667u;
@@ -82,6 +97,7 @@ struct JoystickButtonSpec {
 
 struct ClientSettings {
     bool invert_roll = true;
+    TranslationMode translation_mode = TranslationMode::off;
     SampleRateTier sample_rate = SampleRateTier::hz_50;
     bool high_refresh_100hz = false;
     bool auto_track = true;

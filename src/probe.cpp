@@ -326,10 +326,61 @@ int scan_services(std::uint64_t address, HANDLE stop) {
     return streaming_hits ? 0 : 2;
 }
 
+int imu_csv(std::uint64_t address, int seconds, std::uint8_t service, HANDLE stop) {
+    tracker::Stream stream(address, service, stop);
+    std::clog << "IMU CSV capture started (service " << unsigned(service) << ", " << seconds << " s).\n"
+              << "Suggested 20 s test sequence:\n"
+              << "  0-4 s : Hold still facing forward (bias & noise floor)\n"
+              << "  4-9 s : Lean forward ~15 cm, hold 2 s, then lean back & hold 2 s\n"
+              << "  9-14 s: Shift left ~10 cm, hold 2 s, then return & hold 2 s\n"
+              << " 14-20 s: Keep torso still, turn head left/right +-60 deg twice (lever-arm test)\n"
+              << std::flush;
+    std::cout << "elapsed_s,service,ts1,ts2,qx,qy,qz,qw,f26x,f26y,f26z,f32x,f32y,f32z,ax,ay,az,gx,gy,gz\n"
+              << std::fixed << std::setprecision(6);
+    std::array<std::uint8_t, 8192> buffer{};
+    std::size_t sample_count = 0;
+    const auto start = Clock::now();
+    const auto until = start + std::chrono::seconds(seconds);
+    auto next_tick = start + std::chrono::seconds(1);
+    while (Clock::now() < until) {
+        const auto packet = stream.receive(buffer, 200);
+        if (!packet.empty()) {
+            const auto received_at = Clock::now();
+            const double elapsed = std::chrono::duration<double>(received_at - start).count();
+            for (const auto& frame : motion::decode_imu_frames(packet)) {
+                ++sample_count;
+                std::cout << elapsed << ',' << frame.rotation.service << ','
+                          << frame.ts1 << ',' << frame.ts2 << ','
+                          << frame.rotation.x << ',' << frame.rotation.y << ','
+                          << frame.rotation.z << ',' << frame.rotation.w << ','
+                          << frame.f26[0] << ',' << frame.f26[1] << ',' << frame.f26[2] << ','
+                          << frame.f32[0] << ',' << frame.f32[1] << ',' << frame.f32[2] << ','
+                          << frame.user_accel[0] << ',' << frame.user_accel[1] << ',' << frame.user_accel[2] << ','
+                          << frame.gravity[0] << ',' << frame.gravity[1] << ',' << frame.gravity[2] << '\n';
+            }
+        }
+        const auto now = Clock::now();
+        if (now >= next_tick) {
+            const auto sec = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
+            const char* cue = sec < 4 ? "HOLD STILL"
+                            : sec < 9 ? "LEAN FORWARD ~15cm -> HOLD -> RETURN"
+                            : sec < 14 ? "SHIFT LEFT ~10cm -> HOLD -> RETURN"
+                            : "PURE HEAD TURN LEFT/RIGHT +-60deg";
+            std::clog << "[" << std::setw(2) << sec << "s/" << seconds << "s] samples=" << sample_count
+                      << "  |  " << cue << '\n' << std::flush;
+            next_tick = now + std::chrono::seconds(1);
+        }
+    }
+    std::cout << std::flush;
+    std::clog << "Capture complete. Total IMU frames: " << sample_count << '\n' << std::flush;
+    return sample_count ? 0 : 2;
+}
+
 void usage() {
     std::cout << "PodMotionProbe.exe list\n"
               << "PodMotionProbe.exe probe ADDRESS [SECONDS] [SERVICE_ID] [--csv]\n"
               << "PodMotionProbe.exe probe-radio ADDRESS [SECONDS] [SERVICE_ID] [--csv]\n"
+              << "PodMotionProbe.exe imu-csv ADDRESS [SECONDS] [SERVICE_ID]\n"
               << "PodMotionProbe.exe inspect ADDRESS [SECONDS] [SERVICE_ID]\n"
               << "PodMotionProbe.exe scan ADDRESS\n"
               << "SECONDS defaults to 20 (1-120). SERVICE_ID defaults to 16 (1-31 for inspect; 6, 14, 15, or 16 for probe).\n"
@@ -360,12 +411,13 @@ int wmain(int argc, wchar_t** argv) {
         if (command == L"--help" && argc <= 2) { usage(); return 0; }
         if (command == L"list" && argc == 2) { list_devices(); return 0; }
         const bool probing = command == L"probe" || command == L"probe-radio";
+        const bool imu_logging = command == L"imu-csv";
         const bool inspecting = command == L"inspect";
         const bool scanning = command == L"scan";
         const bool csv = probing && argc >= 4 && std::wstring_view(argv[argc - 1]) == L"--csv";
         if (csv) --argc;
         const bool bridging = command == L"bridge";
-        if ((!bridging && !probing && !inspecting && !scanning) ||
+        if ((!bridging && !probing && !imu_logging && !inspecting && !scanning) ||
             (scanning && argc != 3) ||
             (!scanning && (argc < (bridging ? 4 : 3) || argc > 5))) { usage(); return 64; }
         const auto address = parse_address(argv[2]);
@@ -373,7 +425,8 @@ int wmain(int argc, wchar_t** argv) {
                                      : (argc >= 4 ? number(argv[3]) : (inspecting ? 8 : 20));
         const int service = !bridging && !scanning && argc >= 5 ? number(argv[4]) : 16;
         if ((bridging && argc == 5 && (seconds < 1 || seconds > 3600)) ||
-            (probing && (seconds < 1 || seconds > 120 || !motion::valid_sensor_service(static_cast<std::uint8_t>(service)))) ||
+            ((probing || imu_logging) &&
+             (seconds < 1 || seconds > 120 || !motion::valid_sensor_service(static_cast<std::uint8_t>(service)))) ||
             (inspecting && (seconds < 1 || seconds > 120 || service < 1 || service > 31))) {
             usage();
             return 64;
@@ -387,6 +440,7 @@ int wmain(int argc, wchar_t** argv) {
         if (bridging) return bridge(address, tracker::load_axes(std::filesystem::path(argv[3])), seconds, stop.get());
         if (scanning) return scan_services(address, stop.get());
         if (inspecting) return inspect_aap(address, seconds, static_cast<std::uint8_t>(service), stop.get());
+        if (imu_logging) return imu_csv(address, seconds, static_cast<std::uint8_t>(service), stop.get());
         return probe(address, seconds, static_cast<std::uint8_t>(service), csv, stop.get());
     } catch (const tracker::Cancelled&) {
         std::cerr << "Stopped.\n";

@@ -178,6 +178,12 @@ inline std::size_t format_json_packet(const FramePacket& frame, std::span<char> 
     w.put_fixed(frame.opentrack_pose[4], 2);
     w.put_str(",\"roll\":");
     w.put_fixed(frame.opentrack_pose[5], 2);
+    w.put_str("},\"pos_cm\":{\"x\":");
+    w.put_fixed(frame.opentrack_pose[0], 2);
+    w.put_str(",\"y\":");
+    w.put_fixed(frame.opentrack_pose[1], 2);
+    w.put_str(",\"z\":");
+    w.put_fixed(frame.opentrack_pose[2], 2);
     w.put_str("},\"quat_rel\":");
     w.put_quat(frame.relative_quat);
     w.put_str(",\"quat_raw\":");

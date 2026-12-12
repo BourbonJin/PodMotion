@@ -151,7 +151,7 @@ jobs:
           $sums = (Get-Content -Raw -LiteralPath 'build/PodMotion-SHA256SUMS.txt').Trim()
 
           $template = @'
-          ### Downloads (Windows 11 x64)
+          ### Downloads (Windows 10 / 11 x64)
           - **`PodMotion-Setup-x64.exe`** — Recommended graphical installer (English & Simplified Chinese, auto-detects USB Bluetooth controllers, supports in-place upgrades & one-click OEM recovery).
           - **`PodMotion-win64.zip`** — Portable archive with CLI tools, PowerShell setup scripts, and verified signed `usbip-win2` dependency.
           - **`PodMotion-SHA256SUMS.txt`** — SHA-256 checksums for integrity verification.

@@ -6,6 +6,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $probe = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'PodMotionProbe.exe')) {
     Join-Path $PSScriptRoot 'PodMotionProbe.exe'
+} elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'build\release-win64\PodMotionProbe.exe')) {
+    Join-Path $PSScriptRoot 'build\release-win64\PodMotionProbe.exe'
 } else {
     Join-Path $PSScriptRoot 'dist\PodMotionProbe.exe'
 }
