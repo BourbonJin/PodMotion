@@ -98,6 +98,63 @@ private:
     HDEVINFO set_;
 };
 
+class RegKeyHandle {
+public:
+    explicit RegKeyHandle(HKEY key) : key_(key) {}
+    ~RegKeyHandle() { if (valid()) RegCloseKey(key_); }
+    RegKeyHandle(const RegKeyHandle&) = delete;
+    RegKeyHandle& operator=(const RegKeyHandle&) = delete;
+    bool valid() const { return key_ != nullptr && key_ != INVALID_HANDLE_VALUE; }
+    HKEY get() const { return key_; }
+private:
+    HKEY key_;
+};
+
+std::vector<wchar_t> read_reg_string_value(HKEY key, const wchar_t* value_name) {
+    DWORD type = 0, bytes = 0;
+    const auto status = RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &bytes);
+    if (status != ERROR_SUCCESS || (type != REG_MULTI_SZ && type != REG_SZ) || bytes < sizeof(wchar_t)) return {};
+    std::vector<wchar_t> buffer((bytes + sizeof(wchar_t) - 1) / sizeof(wchar_t) + 2, L'\0');
+    if (RegQueryValueExW(key, value_name, nullptr, &type, reinterpret_cast<BYTE*>(buffer.data()), &bytes) != ERROR_SUCCESS) {
+        return {};
+    }
+    return buffer;
+}
+
+void ensure_winusb_interface_guid(HDEVINFO set, SP_DEVINFO_DATA& device) {
+    // Inbox winusb.inf has an empty [WINUSB.NT.HW] section; composite (&MI_00) USB nodes
+    // do not get GUID_DEVINTERFACE_USB_DEVICE from usbccgp.sys, so winusb.sys exposes no
+    // device interface unless DeviceInterfaceGUIDs is registered under Device Parameters.
+    const RegKeyHandle key(SetupDiCreateDevRegKeyW(set, &device, DICS_FLAG_GLOBAL, 0, DIREG_DEV, nullptr, nullptr));
+    if (!key.valid()) fail("Open the Bluetooth device parameters key for WinUSB interface registration");
+    auto existing = read_reg_string_value(key.get(), L"DeviceInterfaceGUIDs");
+    if (existing.empty()) existing = read_reg_string_value(key.get(), L"DeviceInterfaceGUID");
+    const auto updated = adapter::with_interface_guid(existing, adapter::podmotion_winusb_interface_guid);
+    const auto status = RegSetValueExW(key.get(), L"DeviceInterfaceGUIDs", 0, REG_MULTI_SZ,
+                                       reinterpret_cast<const BYTE*>(updated.data()),
+                                       static_cast<DWORD>(updated.size() * sizeof(wchar_t)));
+    if (status != ERROR_SUCCESS) {
+        SetLastError(static_cast<DWORD>(status));
+        fail("Write DeviceInterfaceGUIDs for WinUSB");
+    }
+}
+
+void remove_winusb_interface_guid(HDEVINFO set, SP_DEVINFO_DATA& device) noexcept {
+    const RegKeyHandle key(SetupDiOpenDevRegKey(set, &device, DICS_FLAG_GLOBAL, 0, DIREG_DEV,
+                                                KEY_QUERY_VALUE | KEY_SET_VALUE));
+    if (!key.valid()) return;
+    const auto existing = read_reg_string_value(key.get(), L"DeviceInterfaceGUIDs");
+    if (existing.empty()) return;
+    const auto updated = adapter::without_interface_guid(existing, adapter::podmotion_winusb_interface_guid);
+    if (updated.empty()) {
+        RegDeleteValueW(key.get(), L"DeviceInterfaceGUIDs");
+    } else {
+        RegSetValueExW(key.get(), L"DeviceInterfaceGUIDs", 0, REG_MULTI_SZ,
+                       reinterpret_cast<const BYTE*>(updated.data()),
+                       static_cast<DWORD>(updated.size() * sizeof(wchar_t)));
+    }
+}
+
 bool install(HDEVINFO set, SP_DEVINFO_DATA& device, SP_DRVINFO_DATA_W* driver) {
     const auto library = LoadLibraryExW(L"newdev.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!library) fail("Load the Windows device installation API");
@@ -255,6 +312,9 @@ void reset_winusb_port(wchar_t* instance, bool startup_retry) {
     if (!startup_retry && !pending_restart)
         throw std::runtime_error("Windows did not confirm a pending WinUSB restart on the Bluetooth controller");
 
+    // Ensure composite (&MI_00) nodes bound by older builds also publish a WinUSB interface after port reset.
+    ensure_winusb_interface_guid(devices.get(), device);
+
     auto port_device = radio;
     if (std::wstring_view(instance).substr(21).starts_with(L"&MI_")) {
         if (CM_Get_Parent(&port_device, radio, 0) != CR_SUCCESS ||
@@ -372,7 +432,9 @@ bool select_driver(bool change, const wchar_t* instance, const wchar_t* inf = nu
     device.cbSize = sizeof(device);
     if (!SetupDiOpenDeviceInfoW(devices.get(), instance, nullptr, 0, &device)) fail("Open the specified USB device instance");
     if (!inf) {
-        return install(devices.get(), device, nullptr);
+        const bool reboot = install(devices.get(), device, nullptr);
+        remove_winusb_interface_guid(devices.get(), device);
+        return reboot;
     }
     const auto inf_path = std::filesystem::absolute(inf).wstring();
     const auto inf_name = std::filesystem::path(inf_path).filename().wstring();
@@ -415,7 +477,11 @@ bool select_driver(bool change, const wchar_t* instance, const wchar_t* inf = nu
         selected.cbSize = sizeof(selected);
         if (!SetupDiGetSelectedDriverW(devices.get(), &device, &selected)) fail("Read the selected device driver");
         std::wcout << L"Selected " << details.InfFileName << L" section " << details.SectionName << L'\n' << std::flush;
-        return change && install(devices.get(), device, &selected);
+        if (!change) return false;
+        if (targeting_winusb) ensure_winusb_interface_guid(devices.get(), device);
+        const bool reboot = install(devices.get(), device, &selected);
+        if (!targeting_winusb) remove_winusb_interface_guid(devices.get(), device);
+        return reboot;
     }
     throw std::runtime_error("The INF did not contain the requested driver section");
 }

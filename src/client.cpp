@@ -35,6 +35,7 @@
 #include "opentrack_setup.hpp"
 #include "radio_pipe.hpp"
 #include "tracker.hpp"
+#include "update_check.hpp"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -92,6 +93,7 @@ enum class ActionId : int {
     toggle_sound,
     toggle_autostart,
     toggle_close_to_tray,
+    check_updates,
     copy_diagnostics,
     open_data_dir,
 };
@@ -115,6 +117,7 @@ constexpr UINT_PTR startup_timer = 2;
 constexpr UINT_PTR hotkey_hold_timer = 3;
 constexpr UINT_PTR feedback_timer = 4;
 constexpr UINT pose_available = WM_APP + 2;
+constexpr UINT update_check_done = WM_APP + 3;
 constexpr int center_hotkey = 1;
 constexpr UINT device_menu_base = 7000;
 constexpr wchar_t window_class_name[] = L"PodMotionClient";
@@ -260,6 +263,8 @@ public:
     }
 
     ~App() {
+        update_cancel_.cancel();
+        if (update_worker_.joinable()) update_worker_.join();
         if (stop_event_) SetEvent(stop_event_);
         if (worker_.joinable()) worker_.join();
         if (stop_event_) CloseHandle(stop_event_);
@@ -643,6 +648,20 @@ public:
                 }
                 return 0;
             }
+            case update_check_done: {
+                update_check::Result res{};
+                {
+                    const std::lock_guard lock(update_mutex_);
+                    res = update_result_;
+                }
+                if (update_worker_.joinable()) update_worker_.join();
+                update_status_ = res.status;
+                update_latest_tag_ = update_check::widen_ascii_tag(res.latest_tag);
+                update_release_url_ = std::move(res.release_url);
+                refresh_update_note();
+                invalidate_window();
+                return 0;
+            }
             case WM_SETTINGCHANGE:
                 if (settings_.theme == client_config::ThemeMode::system_auto) {
                     apply_theme();
@@ -1001,6 +1020,8 @@ private:
         output_note_.clear();
         opentrack_note_.clear();
         system_note_.clear();
+        system_note_ok_ = false;
+        refresh_update_note();
         transient_note_.clear();
         if (capturing_hotkey_) {
             hotkey_note_ = tr().hotkey_capture_prompt;
@@ -1145,8 +1166,10 @@ private:
                 if (client_storage::set_run_at_logon(exe_path_, next)) {
                     logon_enabled_ = next;
                     system_note_ = L"";
+                    system_note_ok_ = false;
                 } else {
                     system_note_ = tr().autostart_err;
+                    system_note_ok_ = false;
                 }
                 invalidate_window();
                 break;
@@ -1156,6 +1179,9 @@ private:
                 client_storage::save_close_to_tray(settings_path_, settings_.close_to_tray);
                 invalidate_window();
                 break;
+            case ActionId::check_updates:
+                handle_check_updates();
+                break;
             case ActionId::copy_diagnostics:
                 if (client_ui::copy_text_to_clipboard(window_, build_diagnostics_summary())) {
                     copied_diag_ = true;
@@ -1163,6 +1189,7 @@ private:
                     invalidate_window();
                 } else {
                     system_note_ = tr().clipboard_err;
+                    system_note_ok_ = false;
                     invalidate_window();
                 }
                 break;
@@ -1951,21 +1978,74 @@ private:
         }
     }
 
+    void refresh_update_note() {
+        const auto& s = tr();
+        if (update_status_ == update_check::Status::update_available && !update_latest_tag_.empty()) {
+            system_note_ = std::wstring(s.update_available_prefix) + update_latest_tag_ + s.update_available_suffix;
+            system_note_ok_ = true;
+        } else if (update_status_ == update_check::Status::up_to_date) {
+            system_note_ = s.update_up_to_date_note;
+            system_note_ok_ = true;
+        } else if (update_status_ == update_check::Status::failed) {
+            system_note_ = s.update_failed_note;
+            system_note_ok_ = false;
+        }
+    }
+
+    void handle_check_updates() {
+        if (!dump_.bmp_path.empty()) return;
+        if (update_status_ == update_check::Status::checking) return;
+        if (update_status_ == update_check::Status::update_available && !update_release_url_.empty()) {
+            const auto res = reinterpret_cast<INT_PTR>(
+                ShellExecuteW(window_, L"open", update_release_url_.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+            if (res <= 32) {
+                system_note_ = tr().browser_err;
+                system_note_ok_ = false;
+                invalidate_window();
+            }
+            return;
+        }
+        if (update_worker_.joinable()) update_worker_.join();
+        update_status_ = update_check::Status::checking;
+        system_note_.clear();
+        system_note_ok_ = false;
+        invalidate_window();
+
+        std::string current_ver;
+        for (const wchar_t ch : std::wstring_view(app_meta::version_string)) {
+            if (ch >= 0x20 && ch <= 0x7e) current_ver.push_back(static_cast<char>(ch));
+        }
+        HWND target = window_;
+        update_worker_ = std::thread([this, target, ver = std::move(current_ver)]() {
+            auto result = update_check::query_latest_release(ver, update_cancel_);
+            if (update_cancel_.cancelled()) return;
+            {
+                const std::lock_guard lock(update_mutex_);
+                update_result_ = std::move(result);
+            }
+            if (target && !update_cancel_.cancelled()) {
+                PostMessageW(target, update_check_done, 0, 0);
+            }
+        });
+    }
+
     void draw_icon_chip_button(ActionId id, float x, float y, float w, float h,
-                               Icon icon, std::wstring_view label, bool active_check = false) {
-        add_zone(id, x, y, w, h, true);
-        const bool hov = (hover_id_ == id);
-        const bool prs = (press_id_ == id);
-        const Color bg = prs ? pal_.surface_active : (hov ? pal_.surface_hover : pal_.surface_2);
-        d2d_.panel(x, y, w, h, 5.5f, bg, pal_.hairline_strong);
-        const Color fg = active_check ? pal_.status_ok : pal_.text_primary;
+                               Icon icon, std::wstring_view label, bool active_check = false,
+                               bool enabled = true, bool accent_ok = false) {
+        add_zone(id, x, y, w, h, enabled);
+        const bool hov = enabled && (hover_id_ == id);
+        const bool prs = enabled && (press_id_ == id);
+        const Color bg = !enabled ? pal_.surface_2 : (prs ? pal_.surface_active : (hov ? pal_.surface_hover : pal_.surface_2));
+        d2d_.panel(x, y, w, h, 5.5f, bg, enabled ? pal_.hairline_strong : pal_.hairline);
+        const bool highlight = enabled && (active_check || accent_ok);
+        const Color fg = !enabled ? pal_.text_disabled : (highlight ? pal_.status_ok : pal_.text_primary);
         const float tw = d2d_.measure_width(label, d2d_.fmt_caption());
         constexpr float icon_sz = 11.0f;
         constexpr float gap = 5.5f;
         const float total_w = icon_sz + gap + tw;
         const float start_x = x + std::max(8.0f, (w - total_w) * 0.5f);
         d2d_.draw_icon(active_check ? Icon::check : icon, start_x + icon_sz * 0.5f, y + h * 0.5f, icon_sz,
-                       active_check ? pal_.status_ok : pal_.text_secondary);
+                       !enabled ? pal_.text_disabled : (highlight ? pal_.status_ok : pal_.text_secondary));
         d2d_.text(label, d2d_.fmt_caption(), start_x + icon_sz + gap, y, w - (start_x - x) - icon_sz - gap - 4.0f, h, fg, Align::left);
     }
 
@@ -2402,14 +2482,36 @@ private:
                                logon_enabled_, true, 34.0f);
         d2d_.hline(36.0f, 504.0f, 346.0f, pal_.hairline);
 
-        d2d_.text(s.label_diagnostics, d2d_.fmt_label(), 36.0f, 346.0f, 102.0f, 42.0f, pal_.text_primary);
-        d2d_.text(L"v" + std::wstring(app_meta::version_string) + L" · MIT",
-                  d2d_.fmt_mono_xs(), 140.0f, 346.0f, 112.0f, 42.0f, pal_.text_secondary);
-        draw_icon_chip_button(ActionId::copy_diagnostics, 264.0f, 354.0f, 134.0f, 26.0f,
+        d2d_.text(s.label_diagnostics, d2d_.fmt_label(), 36.0f, 346.0f, 76.0f, 42.0f, pal_.text_primary);
+        d2d_.text(L"v" + std::wstring(app_meta::version_string),
+                  d2d_.fmt_mono_xs(), 114.0f, 346.0f, 54.0f, 42.0f, pal_.text_secondary);
+        {
+            std::wstring update_label;
+            Icon update_icon = Icon::refresh;
+            bool update_check_mark = false;
+            bool update_accent = false;
+            const bool update_enabled = update_status_ != update_check::Status::checking;
+            if (update_status_ == update_check::Status::checking) {
+                update_label = s.btn_checking_updates;
+            } else if (update_status_ == update_check::Status::up_to_date) {
+                update_label = s.btn_up_to_date;
+                update_check_mark = true;
+            } else if (update_status_ == update_check::Status::update_available && !update_latest_tag_.empty()) {
+                update_label = std::wstring(s.btn_get_update_prefix) + update_latest_tag_;
+                update_icon = Icon::external;
+                update_accent = true;
+            } else {
+                update_label = s.btn_check_updates;
+            }
+            draw_icon_chip_button(ActionId::check_updates, 172.0f, 354.0f, 104.0f, 26.0f,
+                                  update_icon, update_label, update_check_mark, update_enabled, update_accent);
+        }
+        draw_icon_chip_button(ActionId::copy_diagnostics, 282.0f, 354.0f, 120.0f, 26.0f,
                               Icon::copy, copied_diag_ ? s.btn_copied_short : s.btn_copy_diagnostics, copied_diag_);
-        draw_icon_chip_button(ActionId::open_data_dir, 406.0f, 354.0f, 98.0f, 26.0f,
+        draw_icon_chip_button(ActionId::open_data_dir, 408.0f, 354.0f, 96.0f, 26.0f,
                               Icon::external, s.btn_config_dir);
-        d2d_.text(system_note_, d2d_.fmt_caption(), 20.0f, 396.0f, 500.0f, 18.0f, pal_.status_warn);
+        d2d_.text(system_note_, d2d_.fmt_caption(), 20.0f, 396.0f, 500.0f, 18.0f,
+                  system_note_ok_ ? pal_.status_ok : pal_.status_warn);
     }
 
     void paint_scene() {
@@ -2464,10 +2566,18 @@ private:
     std::wstring opentrack_note_;
     std::wstring hotkey_note_;
     std::wstring system_note_;
+    bool system_note_ok_ = false;
     bool hotkey_error_ = false;
     bool copied_py_ = false;
     bool copied_diag_ = false;
     std::wstring transient_note_;
+    update_check::Status update_status_ = update_check::Status::idle;
+    std::wstring update_latest_tag_;
+    std::wstring update_release_url_;
+    update_check::CancelToken update_cancel_;
+    std::mutex update_mutex_;
+    update_check::Result update_result_{};
+    std::thread update_worker_;
 
     std::wstring os_summary_;
     std::wstring status_title_;

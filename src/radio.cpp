@@ -7,6 +7,7 @@
 #include <usb.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cwchar>
 #include <deque>
@@ -175,8 +176,8 @@ public:
             const auto physical_pkt0 = device_descriptor_[7];
             const auto physical_config_size = configuration_.size();
             const auto vendor = adapter::vendor({usbip::little16(device_descriptor_, 8), usbip::little16(device_descriptor_, 10)});
-            mediatek_vendor_ = vendor == adapter::Vendor::mediatek;
-            auto exported = mediatek_vendor_ ? usbip::mediatek_configuration(configuration_) : std::nullopt;
+            mediatek_vendor_.store(vendor == adapter::Vendor::mediatek, std::memory_order_relaxed);
+            auto exported = mediatek_vendor_.load(std::memory_order_relaxed) ? usbip::mediatek_configuration(configuration_) : std::nullopt;
             mediatek_ = exported.has_value();
             if (!exported) {
                 if (!adapter::is_classic_hci(iface.bInterfaceClass, iface.bInterfaceSubClass, iface.bInterfaceProtocol))
@@ -245,7 +246,8 @@ public:
         const auto pipe = static_cast<std::uint8_t>(urb.endpoint | (urb.read ? 0x80 : 0));
         if (radio::is_usb_hci_command(urb)) {
             ensure_pipe_started();
-            if (mediatek_vendor_ && data.size() == 4 && data[0] == 0x38 && data[1] == 0xfc && data[2] == 0x01 && data[3] == 0x01) {
+            if (mediatek_vendor_.load(std::memory_order_relaxed) && data.size() == 4 &&
+                data[0] == 0x38 && data[1] == 0xfc && data[2] == 0x01 && data[3] == 0x01) {
                 // MediaTek's vendor HCI 0xFC38(0x01) puts the physical USB PHY into selective suspend,
                 // which drops the active WinUSB pipes (Win32 31 -> 433). Acknowledge locally instead.
                 {
@@ -278,6 +280,12 @@ public:
                     continue;
                 }
                 if (result.status || result.data.empty()) return result;
+                if (pipe == event_in_) {
+                    if (const auto mfg = adapter::hci_local_version_manufacturer(result.data);
+                        mfg && *mfg == adapter::mediatek_hci_company_id) {
+                        mediatek_vendor_.store(true, std::memory_order_relaxed);
+                    }
+                }
                 auto visible = radio::route_controller_transfer(link_, result.data, pipe == event_in_);
                 if (!visible.empty()) return {0, static_cast<std::uint32_t>(visible.size()), std::move(visible)};
             }
@@ -484,7 +492,7 @@ private:
     usbip::Device identity_{};
     Buffer device_descriptor_, configuration_;
     bool mediatek_ = false;
-    bool mediatek_vendor_ = false;
+    std::atomic<bool> mediatek_vendor_{false};
     std::array<bool, 256> pipes_{};
     std::uint8_t event_in_ = 0, acl_in_ = 0, acl_out_ = 0;
     radio::Link link_;

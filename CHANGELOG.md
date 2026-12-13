@@ -4,6 +4,20 @@
 
 ---
 
+## 0.3.5 — Composite `&MI_00` WinUSB Interface Fix, OEM MediaTek Support, Legacy BIOS Fix & Update Check (2026-12-13)
+
+- **Fixed WinUSB Interface Discovery on Clean Systems With Composite (`&MI_00`) Bluetooth Adapters**:
+  - Root-caused `winusb_if=missing usb_dev_if=missing` on composite Bluetooth USB nodes (such as MediaTek MT7921/MT7922/MT7925, AzureWave/IMC `13D3:*`, and composite Realtek controllers) on clean Windows installations: Microsoft's inbox `winusb.inf` has an empty `[WINUSB.NT.HW]` section and `usbccgp.sys` does not publish `GUID_DEVINTERFACE_USB_DEVICE` on `&MI_00` child PDOs.
+  - `PodMotionRadioSetup.exe` now registers PodMotion's dedicated `DeviceInterfaceGUIDs` entry (`{6A2F9B41-4C7E-48D3-9A56-1E8C3F20B7D4}`) under `Device Parameters` before binding `winusb.inf` (and before port resets), preserves any pre-existing third-party GUIDs, and cleanly removes PodMotion's entry when restoring OEM Bluetooth.
+  - `PodMotionRadioService.exe` now discovers WinUSB interfaces in priority order (`pm_if -> winusb_if -> usb_dev_if`) and logs all three states in redacted diagnostics.
+- **Expanded OEM MediaTek Recognition & Dynamic HCI `0x0046` Fallback**:
+  - Added verified IMC Networks / AzureWave (`0x13D3`, including `0x3563` MT7921 and MT7922/MT7925 modules) and Lite-On (`0x04CA`) MediaTek Bluetooth PIDs in `src/adapter_quirks.hpp`.
+  - Added runtime fallback in `PodMotionRadio.exe` observing `HCI_Read_Local_Version_Information (0x1001)` for Bluetooth SIG Company ID `0x0046` (MediaTek) so any OEM-rebranded MediaTek adapter automatically receives `HCI 0xFC38` selective-suspend protection.
+- **Fixed Legacy BIOS / Secure Boot Off Installation Error (`0xC0000002`)**:
+  - Updated `Setup-PodMotionRadio.ps1` (`Confirm-BootPolicy`) so `Confirm-SecureBootUEFI` throwing `0xC0000002` on Legacy BIOS (MBR) systems or reporting Secure Boot off logs a non-blocking note instead of aborting installation, while continuing to strictly require `testsigning=No`, `nointegritychecks=No`, and enforced Windows kernel code integrity.
+- **Added Optional On-Demand Update Check in Preferences**:
+  - Added a manual **Updates / 检查更新** button in **Preferences** (zero background network traffic; uses Windows `WinHTTP` with system proxy support and strict TLS to compare against GitHub Releases and opens the pinned official release page in the default browser).
+
 ## 0.3.4 — Windows 10 Support, OEM Recovery Hardening & Z-Axis 6-DOF Lean Presets (2026-12-12)
 
 - **Windows 10 x64 (2004 / 22H2+, Build 19041+) Support**:

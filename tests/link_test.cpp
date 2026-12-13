@@ -22,6 +22,19 @@ static_assert(intel && adapter::vendor(*intel) == adapter::Vendor::intel);
 static_assert(adapter::vendor({0x0bda, 1}) == adapter::Vendor::realtek);
 static_assert(adapter::vendor({0x0489, 0xe0cd}) == adapter::Vendor::mediatek);
 static_assert(adapter::vendor({0x0e8d, 0x0616}) == adapter::Vendor::mediatek);
+static_assert(adapter::vendor({0x13d3, 0x3563}) == adapter::Vendor::mediatek);
+static_assert(adapter::vendor({0x13d3, 0x3585}) == adapter::Vendor::mediatek);
+static_assert(adapter::vendor({0x13d3, 0x3588}) == adapter::Vendor::mediatek);
+static_assert(adapter::vendor({0x13d3, 0x3570}) == adapter::Vendor::other);
+static_assert(adapter::vendor({0x04ca, 0x3802}) == adapter::Vendor::mediatek);
+static_assert(adapter::is_mediatek_bluetooth_instance(L"USB\\VID_13D3&PID_3563&MI_00\\FIXTURE"));
+static_assert(!adapter::is_mediatek_bluetooth_instance(L"USB\\VID_13D3&PID_3570&MI_00\\FIXTURE"));
+constexpr std::array<std::uint8_t, 14> kMtkVersionEvt{0x0e, 0x0c, 0x01, 0x01, 0x10, 0x00, 0x0b, 0x00, 0x00, 0x0b, 0x46, 0x00, 0x00, 0x00};
+constexpr std::array<std::uint8_t, 14> kIntelVersionEvt{0x0e, 0x0c, 0x01, 0x01, 0x10, 0x00, 0x0b, 0x00, 0x00, 0x0b, 0x02, 0x00, 0x00, 0x00};
+constexpr std::array<std::uint8_t, 14> kFailedVersionEvt{0x0e, 0x0c, 0x01, 0x01, 0x10, 0x01, 0x0b, 0x00, 0x00, 0x0b, 0x46, 0x00, 0x00, 0x00};
+static_assert(adapter::hci_local_version_manufacturer(kMtkVersionEvt) == adapter::mediatek_hci_company_id);
+static_assert(adapter::hci_local_version_manufacturer(kIntelVersionEvt) == std::uint16_t{0x0002});
+static_assert(!adapter::hci_local_version_manufacturer(kFailedVersionEvt).has_value());
 static_assert(adapter::is_classic_hci(0xe0, 1, 1) && !adapter::is_classic_hci(0xff, 1, 1));
 static_assert(!adapter::usb_product(L"USB\\VID_0489&PID_E111&MI_G0\\FIXTURE"));
 static_assert(!adapter::usb_product(L"USB\\VID_0489&PID_E111\\"));
@@ -53,6 +66,35 @@ void check(bool pass, const char* message) {
 }  // namespace
 
 int main() {
+    {
+        const auto added = adapter::with_interface_guid({}, adapter::podmotion_winusb_interface_guid);
+        const auto parsed = adapter::parse_multi_sz(added);
+        check(parsed.size() == 1 && parsed[0] == adapter::podmotion_winusb_interface_guid,
+              "empty DeviceInterfaceGUIDs receives PodMotion GUID");
+        check(added.size() >= 2 && added[added.size() - 1] == L'\0' && added[added.size() - 2] == L'\0',
+              "REG_MULTI_SZ output is double-null-terminated");
+
+        const auto dedup = adapter::with_interface_guid(added, L"{6a2f9b41-4c7e-48d3-9a56-1e8c3f20b7d4}");
+        check(adapter::parse_multi_sz(dedup).size() == 1, "GUID append deduplicates case-insensitively");
+
+        constexpr wchar_t third_party[] = L"{7b3c9a52-6e1d-4f0b-9c2a-5d8e1f4a6b37}\0";
+        const auto merged = adapter::with_interface_guid(third_party, adapter::podmotion_winusb_interface_guid);
+        const auto merged_entries = adapter::parse_multi_sz(merged);
+        check(merged_entries.size() == 2 &&
+              merged_entries[0] == L"{7b3c9a52-6e1d-4f0b-9c2a-5d8e1f4a6b37}" &&
+              merged_entries[1] == adapter::podmotion_winusb_interface_guid,
+              "pre-existing third-party GUID is preserved when appending PodMotion GUID");
+
+        const auto restored = adapter::without_interface_guid(merged, adapter::podmotion_winusb_interface_guid);
+        const auto restored_entries = adapter::parse_multi_sz(restored);
+        check(restored_entries.size() == 1 &&
+              restored_entries[0] == L"{7b3c9a52-6e1d-4f0b-9c2a-5d8e1f4a6b37}",
+              "removing PodMotion GUID leaves pre-existing third-party GUID intact");
+
+        const auto cleared = adapter::without_interface_guid(added, adapter::podmotion_winusb_interface_guid);
+        check(cleared.empty(), "removing sole PodMotion GUID yields empty buffer for value deletion");
+    }
+
     constexpr std::array<std::uint8_t, 13> buffers{0x0e, 11, 1, 5, 0x10, 0, 0xfd, 3, 0, 8, 0, 0, 0};
     constexpr std::array<std::uint8_t, 13> connected{3, 11, 0, 0x27, 0, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 1, 1};
 

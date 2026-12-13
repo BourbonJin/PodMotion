@@ -35,6 +35,7 @@
 
 namespace {
 using Path = std::filesystem::path;
+constexpr GUID podmotion_winusb_interface{0x6a2f9b41, 0x4c7e, 0x48d3, {0x9a, 0x56, 0x1e, 0x8c, 0x3f, 0x20, 0xb7, 0xd4}};
 constexpr GUID winusb_interface{0xdee824ef, 0x729b, 0x4a0e, {0x9c, 0x14, 0xb7, 0x11, 0x7d, 0x33, 0xa8, 0x17}};
 
 [[noreturn]] void fail(const char* action, DWORD error = GetLastError()) {
@@ -356,8 +357,8 @@ std::wstring find_radio_path(const std::wstring& instance, const GUID& interface
 }
 
 std::wstring radio_path(const std::wstring& instance) {
-    auto path = find_radio_path(instance, winusb_interface);
-    if (!path.empty()) return path;
+    if (auto path = find_radio_path(instance, podmotion_winusb_interface); !path.empty()) return path;
+    if (auto path = find_radio_path(instance, winusb_interface); !path.empty()) return path;
     // The hub publishes this interface even when the original driver owns the device.
     return find_radio_path(instance, GUID_DEVINTERFACE_USB_DEVICE);
 }
@@ -404,6 +405,7 @@ void log_missing_winusb_interface(const std::wstring& instance, std::wstring_vie
             log << "query-error(0x" << std::hex << listed << std::dec << ')';
         }
     };
+    log_interface(podmotion_winusb_interface, "pm_if");
     log_interface(winusb_interface, "winusb_if");
     log_interface(GUID_DEVINTERFACE_USB_DEVICE, "usb_dev_if");
     log << '\n' << std::flush;
@@ -1120,7 +1122,7 @@ public:
             if (!raw_log) throw std::runtime_error("Cannot open the radio service log");
             TimestampedLogBuf ts_buf(raw_log.rdbuf());
             std::ostream log(&ts_buf);
-            log << "PodMotionRadioService v0.3.4 starting (online_activation="
+            log << "PodMotionRadioService v0.3.5 starting (online_activation="
                 << (try_online_activation ? 1 : 0) << ")\n" << std::flush;
             report(SERVICE_RUNNING);
             try { RadioManager{}.run(events_, log, try_online_activation); }

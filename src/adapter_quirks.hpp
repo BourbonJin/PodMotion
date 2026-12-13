@@ -4,8 +4,10 @@
 #include <initializer_list>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace adapter {
 enum class Vendor { other, mediatek, intel, realtek };
@@ -16,6 +18,41 @@ struct Product {
 };
 
 inline constexpr Product tested_mediatek{0x0489, 0xe111};
+inline constexpr std::uint16_t mediatek_hci_company_id = 0x0046;
+inline constexpr std::wstring_view podmotion_winusb_interface_guid = L"{6A2F9B41-4C7E-48D3-9A56-1E8C3F20B7D4}";
+
+constexpr bool is_known_oem_mediatek_pid(std::uint16_t vid, std::uint16_t pid) {
+    if (vid == 0x13d3) {
+        switch (pid) {
+            // IMC Networks / AzureWave MediaTek MT7921, MT7922, MT7925 / RZ738 modules.
+            case 0x3563:
+            case 0x3564:
+            case 0x3567:
+            case 0x3568:
+            case 0x3585:
+            case 0x3588:
+            case 0x3589:
+            case 0x3602:
+            case 0x3603:
+            case 0x3604:
+            case 0x3608:
+            case 0x3609:
+            case 0x3627:
+            case 0x3628:
+            case 0x3630:
+            case 0x3635:
+            case 0x3636:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (vid == 0x04ca) {
+        // Lite-On MediaTek MT7921 / MT7922 modules.
+        return pid == 0x3802 || pid == 0x3804;
+    }
+    return false;
+}
 
 constexpr Vendor vendor(Product id) {
     switch (id.vid) {
@@ -23,8 +60,18 @@ constexpr Vendor vendor(Product id) {
         case 0x0bda: return Vendor::realtek;
         case 0x0e8d:
         case 0x0489: return Vendor::mediatek;
-        default: return Vendor::other;
+        default:
+            return is_known_oem_mediatek_pid(id.vid, id.pid) ? Vendor::mediatek : Vendor::other;
     }
+}
+
+constexpr std::optional<std::uint16_t> hci_local_version_manufacturer(std::span<const std::uint8_t> event) {
+    // HCI Command Complete (0x0E) for Read_Local_Version_Information (opcode 0x1001, status 0x00).
+    if (event.size() < 14 || event[0] != 0x0e || event[1] < 12 ||
+        event[3] != 0x01 || event[4] != 0x10 || event[5] != 0x00) {
+        return {};
+    }
+    return static_cast<std::uint16_t>(event[10] | (static_cast<std::uint16_t>(event[11]) << 8));
 }
 
 constexpr bool startup_port_reset_due(Vendor vendor, unsigned failed_attempts) {
@@ -122,5 +169,51 @@ constexpr bool can_bind_winusb(std::wstring_view instance, bool bluetooth_class,
     if (has_classic_hci_compatible_id(compatible_ids)) return true;
     if (*product == tested_mediatek && is_mediatek_bluetooth_instance(instance)) return true;
     return bluetooth_class;
+}
+
+inline std::vector<std::wstring> parse_multi_sz(std::span<const wchar_t> raw) {
+    std::vector<std::wstring> entries;
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        std::size_t end = pos;
+        while (end < raw.size() && raw[end] != L'\0') ++end;
+        if (end == pos) break;
+        entries.emplace_back(raw.data() + pos, end - pos);
+        pos = end + 1;
+    }
+    return entries;
+}
+
+inline std::vector<wchar_t> serialize_multi_sz(std::span<const std::wstring> entries) {
+    std::vector<wchar_t> out;
+    bool has_entry = false;
+    for (const auto& entry : entries) {
+        if (entry.empty()) continue;
+        has_entry = true;
+        out.insert(out.end(), entry.begin(), entry.end());
+        out.push_back(L'\0');
+    }
+    if (!has_entry) return {};
+    out.push_back(L'\0');
+    return out;
+}
+
+inline std::vector<wchar_t> with_interface_guid(std::span<const wchar_t> existing, std::wstring_view guid) {
+    auto entries = parse_multi_sz(existing);
+    for (const auto& entry : entries) {
+        if (iequals_ascii(entry, guid)) return serialize_multi_sz(entries);
+    }
+    entries.emplace_back(guid);
+    return serialize_multi_sz(entries);
+}
+
+inline std::vector<wchar_t> without_interface_guid(std::span<const wchar_t> existing, std::wstring_view guid) {
+    auto entries = parse_multi_sz(existing);
+    std::vector<std::wstring> kept;
+    kept.reserve(entries.size());
+    for (auto& entry : entries) {
+        if (!iequals_ascii(entry, guid)) kept.push_back(std::move(entry));
+    }
+    return serialize_multi_sz(kept);
 }
 }  // namespace adapter

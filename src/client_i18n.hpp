@@ -219,6 +219,14 @@ struct Strings {
     const wchar_t* btn_copied_short;
     const wchar_t* btn_copy_diagnostics;
     const wchar_t* btn_config_dir;
+    const wchar_t* btn_check_updates;
+    const wchar_t* btn_checking_updates;
+    const wchar_t* btn_up_to_date;
+    const wchar_t* btn_get_update_prefix;
+    const wchar_t* update_available_prefix;
+    const wchar_t* update_available_suffix;
+    const wchar_t* update_up_to_date_note;
+    const wchar_t* update_failed_note;
 };
 
 inline constexpr Strings zh_cn_strings{
@@ -332,8 +340,12 @@ inline constexpr Strings zh_cn_strings{
     L"× 和最小化都隐藏到托盘", L"× 退出，最小化隐藏到托盘",
     L"登录时启动", L"登录 Windows 后在托盘启动",
     L"无法更新登录启动设置，请重试。",
-    L"诊断与配置",
+    L"版本与诊断",
     L"已复制", L"复制脱敏诊断", L"配置目录",
+    L"检查更新", L"检查中…", L"已是最新", L"更新 ",
+    L"发现新版本 ", L"，点击「更新」前往 GitHub 下载覆盖安装。",
+    L"当前已是最新版本。",
+    L"无法连接 GitHub Releases，请检查网络或代理后重试。",
 };
 
 inline constexpr Strings en_us_strings{
@@ -447,8 +459,12 @@ inline constexpr Strings en_us_strings{
     L"Both × and minimize hide to tray", L"× quits app; minimize hides to tray",
     L"Launch at Sign-In", L"Start minimized in tray after Windows sign-in",
     L"Could not update Windows sign-in startup setting.",
-    L"Diagnostics",
-    L"Copied", L"Copy Diagnostics", L"Config Folder",
+    L"About",
+    L"Copied", L"Diagnostics", L"Data Folder",
+    L"Updates", L"Checking…", L"Up to date", L"Get ",
+    L"Version ", L" is available. Click Get to open GitHub Releases.",
+    L"PodMotion is up to date.",
+    L"Could not reach GitHub Releases. Check network or proxy and retry.",
 };
 
 inline constexpr const Strings& strings(bool english) noexcept {

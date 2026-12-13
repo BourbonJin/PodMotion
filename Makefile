@@ -30,9 +30,9 @@ all: $(TRACKER_OUT)/PodMotionProbe.exe $(TRACKER_OUT)/PodMotion.exe $(TRACKER_OU
 $(TRACKER_OUT)/PodMotionProbe.exe: src/probe.cpp $(TRACKER) | $(TRACKER_OUT)
 	"$(WIN_CXX)" $(FLAGS) -static -s -municode src/probe.cpp src/tracker.cpp $(TRACKER_LIBS) -o $@
 
-CLIENT_SOURCES := src/client.cpp src/client_storage.cpp src/joystick_hotkey.cpp src/opentrack_setup.cpp src/tracker.cpp
-CLIENT_HEADERS := src/app_metadata.hpp src/backend_status.hpp src/client_theme.hpp src/client_d2d.hpp src/client_i18n.hpp src/client_config.hpp src/client_storage.hpp src/joystick_hotkey.hpp src/opentrack_setup.hpp src/calibration_session.hpp src/client_tray.hpp src/pitch_calibration.hpp $(TRACKER)
-CLIENT_LIBS := $(TRACKER_LIBS) -lgdi32 -ld2d1 -ldwrite -ldwmapi -lshell32 -lole32 -luuid -lwinmm -lhid
+CLIENT_SOURCES := src/client.cpp src/client_storage.cpp src/joystick_hotkey.cpp src/opentrack_setup.cpp src/tracker.cpp src/update_check.cpp
+CLIENT_HEADERS := src/app_metadata.hpp src/backend_status.hpp src/client_theme.hpp src/client_d2d.hpp src/client_i18n.hpp src/client_config.hpp src/client_storage.hpp src/joystick_hotkey.hpp src/opentrack_setup.hpp src/calibration_session.hpp src/client_tray.hpp src/pitch_calibration.hpp src/update_check.hpp $(TRACKER)
+CLIENT_LIBS := $(TRACKER_LIBS) -lgdi32 -ld2d1 -ldwrite -ldwmapi -lshell32 -lole32 -luuid -lwinmm -lhid -lwinhttp
 
 $(TRACKER_OUT)/PodMotion.exe: $(CLIENT_SOURCES) $(CLIENT_HEADERS) $(CLIENT_RESOURCE) | $(TRACKER_OUT)
 	"$(WIN_CXX)" $(FLAGS) -static -s -municode -mwindows $(CLIENT_SOURCES) $(CLIENT_RESOURCE) $(CLIENT_LIBS) -o $@
@@ -102,7 +102,7 @@ build/client_persistence_test.exe: tests/client_persistence_test.cpp src/client_
 	"$(WIN_CXX)" $(FLAGS) -static -s tests/client_persistence_test.cpp src/client_storage.cpp src/opentrack_setup.cpp -lshell32 -lole32 -luuid -ladvapi32 -o $@
 
 $(RADIO_OUT)/PodMotionRadioSetup.exe: src/radio_setup.cpp src/adapter_quirks.hpp | $(RADIO_OUT)
-	"$(WIN_CXX)" $(FLAGS) -static -s -municode src/radio_setup.cpp -lsetupapi -lcfgmgr32 -o $@
+	"$(WIN_CXX)" $(FLAGS) -static -s -municode src/radio_setup.cpp -lsetupapi -lcfgmgr32 -ladvapi32 -o $@
 
 $(RADIO_OUT)/PodMotionRadioService.exe: src/radio_manager.cpp src/adapter_quirks.hpp src/backend_status.hpp src/radio_pipe.hpp build/service-resource.o | $(RADIO_OUT)
 	"$(WIN_CXX)" $(FLAGS) -static -s -municode src/radio_manager.cpp build/service-resource.o -lsetupapi -lcfgmgr32 -ladvapi32 -o $@

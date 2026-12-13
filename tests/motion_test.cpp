@@ -9,6 +9,7 @@
 #include "../src/inertial_6dof.hpp"
 #include "../src/pitch_calibration.hpp"
 #include "../src/sensor_service.hpp"
+#include "../src/update_check.hpp"
 #include "../src/yaw_drift.hpp"
 
 #include <array>
@@ -698,7 +699,7 @@ int main() {
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
               diag_text.find(L"target=60 Hz") != std::wstring::npos &&
               diag_text.find(L"[sendto_err=10013]") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.4") != std::wstring::npos,
+              diag_text.find(L"PodMotion v0.3.5") != std::wstring::npos,
               "diagnostic summary is pure English ASCII, strips PII, and exposes target rate and UDP error");
         check(diag_text.find(L"ServiceLogTail:") != std::wstring::npos &&
               diag_text.find(L"usb=8087:0026 status=0x180200A prob=10") != std::wstring::npos &&
@@ -903,6 +904,30 @@ int main() {
         const auto lean_diag_text = app_meta::build_redacted_diagnostics(lean_diag);
         check(lean_diag_text.find(L"lean=hybrid") != std::wstring::npos,
               "redacted diagnostics reports active 6-DOF lean mode");
+    }
+
+    // Update check version parsing, GitHub Release JSON extraction, and pinned URL construction
+    {
+        static_assert(update_check::parse_semver("v0.3.5") == update_check::SemVer{0, 3, 5});
+        static_assert(update_check::parse_semver("0.3.4") == update_check::SemVer{0, 3, 4});
+        static_assert(update_check::parse_semver("v1.2.3-rc1") == update_check::SemVer{1, 2, 3});
+        static_assert(!update_check::parse_semver("invalid").has_value());
+        static_assert(!update_check::parse_semver("v1").has_value());
+        static_assert(update_check::is_newer_version("0.3.4", "v0.3.5"));
+        static_assert(update_check::is_newer_version("0.3.5", "v0.4.0"));
+        static_assert(!update_check::is_newer_version("0.3.5", "v0.3.5"));
+        static_assert(!update_check::is_newer_version("0.3.5", "v0.3.4"));
+
+        const std::string_view github_json =
+            R"({"url":"https://api.github.com/repos/BourbonJin/PodMotion/releases/1","assets":[{"tag_name":"v9.9.9"}],"tag_name":"v0.3.6","html_url":"https://evil.example/phish"})";
+        const auto extracted = update_check::extract_release_tag(github_json);
+        check(extracted && *extracted == "v0.3.6", "extract_release_tag reads top-level tag_name and ignores nested keys");
+        check(update_check::canonical_release_url(*extracted) == L"https://github.com/BourbonJin/PodMotion/releases/tag/v0.3.6",
+              "canonical_release_url pins official GitHub Releases tag URL");
+        check(update_check::canonical_release_url("v0.3.6/../../evil") == L"https://github.com/BourbonJin/PodMotion/releases/latest",
+              "canonical_release_url rejects unsafe tag characters");
+        check(!update_check::extract_release_tag(R"({"name":"no-tag"})").has_value(),
+              "extract_release_tag returns nullopt when tag_name is absent");
     }
 
     std::cout << "PodMotion SensorDataWX, UDP JSON telemetry, privacy redaction, and pose checks passed.\n";

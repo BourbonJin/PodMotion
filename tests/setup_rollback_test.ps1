@@ -12,7 +12,8 @@ $fnNames = @(
     'Undo-FailedInstall','Restore-OemState','Complete-BackendRemoval','Start-Backend',
     'Read-RuntimeStatus','Wait-Online','Test-UsbipKernelReady','Confirm-UsbipDriver','Invoke-InstallUsbip',
     'Wait-OriginalAdapter','Get-UpgradeDisposition','Test-OriginalDriverSource',
-    'Save-OriginalDriver','Restore-Adapter','Test-PhysicalAdapter','Remove-ObsoleteOemBackups'
+    'Save-OriginalDriver','Restore-Adapter','Test-PhysicalAdapter','Remove-ObsoleteOemBackups',
+    'Confirm-BootPolicy'
 )
 $astFunctions = @{}
 foreach ($name in $fnNames) {
@@ -340,6 +341,26 @@ try {
         Assert-Result ((Get-UpgradeDisposition) -eq 16) 'Inbox-backed latched recovery must be retryable.'
         Write-Output 'Inbox Bluetooth preparation, recovery, and upgrade checks passed.'
     } finally { $env:SystemRoot = $previousSystemRoot }
+
+    # --- Legacy BIOS / Secure Boot off boot-policy compatibility check ---
+    . ([scriptblock]::Create($astFunctions['Confirm-BootPolicy']))
+    $fakeBcdPath = Join-Path $env:SystemRoot 'System32\bcdedit.exe'
+    $script:fakeBcdLines = @('identifier              {current}', 'testsigning             No')
+    function Invoke-FakeBcdEdit { $script:LASTEXITCODE = 0; $script:fakeBcdLines }
+    Set-Alias -Name $fakeBcdPath -Value Invoke-FakeBcdEdit
+    try {
+        function Confirm-SecureBootUEFI { throw [System.PlatformNotSupportedException]::new('Cmdlet not supported on this platform: 0xC0000002') }
+        Confirm-BootPolicy
+        function Confirm-SecureBootUEFI { $false }
+        Confirm-BootPolicy
+        $script:fakeBcdLines = @('identifier              {current}', 'testsigning             Yes')
+        $rejected = $false
+        try { Confirm-BootPolicy } catch { $rejected = $true }
+        Assert-Result $rejected 'Confirm-BootPolicy must still reject testsigning=Yes when Secure Boot is off.'
+        Write-Output 'Legacy BIOS / Secure Boot off boot-policy checks passed.'
+    } finally {
+        Remove-Item "Alias:$fakeBcdPath" -ErrorAction SilentlyContinue
+    }
 } finally {
     if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
 }

@@ -193,7 +193,13 @@ function Copy-BackendFiles {
 }
 
 function Confirm-BootPolicy {
-    if (!(Confirm-SecureBootUEFI)) { throw 'Secure Boot must be on before switching the adapter.' }
+    try {
+        if (!(Confirm-SecureBootUEFI)) {
+            Write-Host 'Note: UEFI Secure Boot is off; continuing because kernel code integrity is enforced.'
+        }
+    } catch {
+        Write-Host "Note: UEFI Secure Boot check is unavailable on this firmware ($($_.Exception.Message)); continuing with kernel code integrity check."
+    }
     $bcd = & "$env:SystemRoot\System32\bcdedit.exe" /enum '{current}'
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the active Windows boot entry.' }
     $disabled = @('No', [string][char]0x5426)
