@@ -346,7 +346,9 @@ try {
     . ([scriptblock]::Create($astFunctions['Confirm-BootPolicy']))
     $fakeBcdPath = Join-Path $env:SystemRoot 'System32\bcdedit.exe'
     $script:fakeBcdLines = @('identifier              {current}', 'testsigning             No')
+    $script:fakeCodeIntegrity = $true
     function Invoke-FakeBcdEdit { $script:LASTEXITCODE = 0; $script:fakeBcdLines }
+    function Test-KernelCodeIntegrity { $script:fakeCodeIntegrity }
     Set-Alias -Name $fakeBcdPath -Value Invoke-FakeBcdEdit
     try {
         function Confirm-SecureBootUEFI { throw [System.PlatformNotSupportedException]::new('Cmdlet not supported on this platform: 0xC0000002') }
@@ -357,6 +359,11 @@ try {
         $rejected = $false
         try { Confirm-BootPolicy } catch { $rejected = $true }
         Assert-Result $rejected 'Confirm-BootPolicy must still reject testsigning=Yes when Secure Boot is off.'
+        $script:fakeBcdLines = @('identifier              {current}', 'testsigning             No')
+        $script:fakeCodeIntegrity = $false
+        $ciRejected = $false
+        try { Confirm-BootPolicy } catch { $ciRejected = $true }
+        Assert-Result $ciRejected 'Confirm-BootPolicy must still reject unenforced kernel code integrity.'
         Write-Output 'Legacy BIOS / Secure Boot off boot-policy checks passed.'
     } finally {
         Remove-Item "Alias:$fakeBcdPath" -ErrorAction SilentlyContinue

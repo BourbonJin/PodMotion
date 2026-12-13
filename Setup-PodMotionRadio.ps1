@@ -192,20 +192,7 @@ function Copy-BackendFiles {
     }
 }
 
-function Confirm-BootPolicy {
-    try {
-        if (!(Confirm-SecureBootUEFI)) {
-            Write-Host 'Note: UEFI Secure Boot is off; continuing because kernel code integrity is enforced.'
-        }
-    } catch {
-        Write-Host "Note: UEFI Secure Boot check is unavailable on this firmware ($($_.Exception.Message)); continuing with kernel code integrity check."
-    }
-    $bcd = & "$env:SystemRoot\System32\bcdedit.exe" /enum '{current}'
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read the active Windows boot entry.' }
-    $disabled = @('No', [string][char]0x5426)
-    foreach ($entry in $bcd | Where-Object { $_ -match '^\s*(testsigning|nointegritychecks)\s+' }) {
-        if (($entry.Trim() -split '\s+', 2)[1] -notin $disabled) { throw "Boot option must be off: $entry" }
-    }
+function Test-KernelCodeIntegrity {
     if (!('PodMotionCodeIntegrity' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -222,7 +209,24 @@ public static class PodMotionCodeIntegrity {
 }
 '@
     }
-    if (![PodMotionCodeIntegrity]::Enforced()) {
+    return [PodMotionCodeIntegrity]::Enforced()
+}
+
+function Confirm-BootPolicy {
+    try {
+        if (!(Confirm-SecureBootUEFI)) {
+            Write-Host 'Note: UEFI Secure Boot is off; continuing because kernel code integrity is enforced.'
+        }
+    } catch {
+        Write-Host "Note: UEFI Secure Boot check is unavailable on this firmware ($($_.Exception.Message)); continuing with kernel code integrity check."
+    }
+    $bcd = & "$env:SystemRoot\System32\bcdedit.exe" /enum '{current}'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the active Windows boot entry.' }
+    $disabled = @('No', [string][char]0x5426)
+    foreach ($entry in $bcd | Where-Object { $_ -match '^\s*(testsigning|nointegritychecks)\s+' }) {
+        if (($entry.Trim() -split '\s+', 2)[1] -notin $disabled) { throw "Boot option must be off: $entry" }
+    }
+    if (!(Test-KernelCodeIntegrity)) {
         throw 'The running Windows kernel does not report production code integrity. Restart and check the boot policy.'
     }
 }
