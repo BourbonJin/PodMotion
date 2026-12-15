@@ -54,6 +54,14 @@ constexpr bool is_known_oem_mediatek_pid(std::uint16_t vid, std::uint16_t pid) {
     return false;
 }
 
+constexpr bool is_known_oem_realtek_pid(std::uint16_t vid, std::uint16_t pid) {
+    if (vid == 0x13d3) {
+        // IMC Networks / AzureWave Realtek RTL8852 / RTL8922AE modules.
+        return pid == 0x3570 || pid == 0x3571 || pid == 0x3572 || pid == 0x3617;
+    }
+    return false;
+}
+
 constexpr Vendor vendor(Product id) {
     switch (id.vid) {
         case 0x8087: return Vendor::intel;
@@ -61,7 +69,9 @@ constexpr Vendor vendor(Product id) {
         case 0x0e8d:
         case 0x0489: return Vendor::mediatek;
         default:
-            return is_known_oem_mediatek_pid(id.vid, id.pid) ? Vendor::mediatek : Vendor::other;
+            if (is_known_oem_mediatek_pid(id.vid, id.pid)) return Vendor::mediatek;
+            if (is_known_oem_realtek_pid(id.vid, id.pid)) return Vendor::realtek;
+            return Vendor::other;
     }
 }
 

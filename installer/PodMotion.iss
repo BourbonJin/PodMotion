@@ -12,7 +12,7 @@
 [Setup]
 AppId={{B48E2A5C-7D1F-49E3-9B6A-3D2C8E40F7A1}
 AppName=PodMotion
-AppVersion=0.3.5
+AppVersion=0.3.6
 DefaultDirName={autopf}\PodMotion
 DisableDirPage=yes
 UsePreviousAppDir=no

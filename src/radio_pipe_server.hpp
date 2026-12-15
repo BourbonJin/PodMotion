@@ -183,7 +183,7 @@ private:
 
         ResetEvent(data_ready_.get());
         DWORD count = 0;
-        std::array<std::uint8_t, 1691> data{};
+        std::array<std::uint8_t, 2582> data{};
         if (!pipe_io(Io::read, read_event_.get(), cancelled, data.data(), static_cast<DWORD>(data.size()), 2000, count) ||
             count != 10 || data[0] != 'A' || data[1] != 'P' || data[8] || data[9])
             return;

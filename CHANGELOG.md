@@ -4,6 +4,20 @@
 
 ---
 
+## 0.3.6 — Realtek RTL8922AE Fix, Apple RemoteHID (`0x0800`) H1 Support & Ready-State Diagnostics (2026-12-15)
+
+- **Fixed Realtek RTL8922AE (`13D3:3617`, `RtkBtFilter2`) & Non-MediaTek Bluetooth Startup Compatibility**:
+  - Recognized OEM Realtek modules (`13D3:3617` RTL8922AE, `13D3:3570..3572`) in `src/adapter_quirks.hpp`.
+  - Generalized `WinUsbRadio::reset_controller_state()` so pre-attach `HCI_Reset (0x0C03)` is sent only for MediaTek controllers, leaving firmware/RF initialization on Realtek, Intel, Qualcomm, CSR, and other adapters completely to their native Windows Bluetooth drivers.
+  - Preserved physical `bcdUSB <= 0x0200` (such as `0x0100` on `RTL8922AE`) instead of rewriting it upward to `0x0200` (still capping USB `2.01+` to `0x0200`).
+  - Community-verified on ASUS Realtek RTL8922AE (`13D3:3617`) + AirPods Pro 3.
+- **Added Apple `RemoteHID (0x00000800)` Protocol Support for AirPods 3 / H1-Chip AirPods (Experimental)**:
+  - Raised L2CAP `preferred_mtu` and named-pipe receive buffer to iOS-native `2582` bytes so full `RemoteHID` `DeviceConnect` descriptors (e.g., 833-byte `devmotion6`) arrive without truncation.
+  - Added automatic `DeviceConnect` discovery of `devmotion6`, `HostConnect` fallback, `SetReport` interval start/live-rate-change/stop commands, 58-byte `InputReport` IMU block decoding (with or without `u64` timestamps), and strict server-side `aap::allowed_request` whitelisting.
+- **Upgraded Ready-State Redacted Diagnostics**:
+  - `WinUSB radio:` now logs physical USB class/subclass/protocol and full interface topology (`cls=... ifaces=phys->exp [...]`).
+  - Startup and runtime failed URBs (`URB ep=... setup=... op=... status=... win32=...`) plus redacted HCI version/error events (`HCI_VER`, `HCI_ERR`, `HCI_STAT`, `HCI_CONN`) are flushed directly to `radio-service.log` when the adapter becomes ready and during operation.
+
 ## 0.3.5 — Composite `&MI_00` WinUSB Interface Fix, OEM MediaTek Support, Legacy BIOS Fix & Update Check (2026-12-13)
 
 - **Fixed WinUSB Interface Discovery on Clean Systems With Composite (`&MI_00`) Bluetooth Adapters**:

@@ -173,8 +173,26 @@ public:
             if (device_descriptor_.size() != 18 || !device_descriptor_[17])
                 throw std::runtime_error("Invalid Bluetooth USB device descriptor");
             const auto physical_bcd = usbip::little16(device_descriptor_, 2);
+            const auto physical_cls = device_descriptor_[4];
+            const auto physical_sub = device_descriptor_[5];
+            const auto physical_pro = device_descriptor_[6];
             const auto physical_pkt0 = device_descriptor_[7];
             const auto physical_config_size = configuration_.size();
+            const unsigned physical_ifaces = configuration_.size() >= 5 ? unsigned(configuration_[4]) : 0u;
+            std::ostringstream phys_desc;
+            for (std::size_t off = 9; off + 2 <= configuration_.size();) {
+                const std::size_t dlen = configuration_[off];
+                if (dlen < 2 || off + dlen > configuration_.size()) break;
+                if (configuration_[off + 1] == 4 && dlen >= 9 && configuration_[off + 3] == 0) {
+                    if (phys_desc.tellp() > 0) phys_desc << ' ';
+                    phys_desc << unsigned(configuration_[off + 2]) << ':'
+                              << std::hex << std::setfill('0') << std::setw(2) << unsigned(configuration_[off + 5])
+                              << '/' << std::setw(2) << unsigned(configuration_[off + 6])
+                              << '/' << std::setw(2) << unsigned(configuration_[off + 7])
+                              << std::dec << '(' << unsigned(configuration_[off + 4]) << ')';
+                }
+                off += dlen;
+            }
             const auto vendor = adapter::vendor({usbip::little16(device_descriptor_, 8), usbip::little16(device_descriptor_, 10)});
             mediatek_vendor_.store(vendor == adapter::Vendor::mediatek, std::memory_order_relaxed);
             auto exported = mediatek_vendor_.load(std::memory_order_relaxed) ? usbip::mediatek_configuration(configuration_) : std::nullopt;
@@ -186,8 +204,10 @@ public:
             }
             if (!exported) throw std::runtime_error("Expected a standard Classic Bluetooth USB HCI interface");
             configuration_ = std::move(*exported);
-            device_descriptor_[2] = 0;
-            device_descriptor_[3] = 2;
+            if (physical_bcd > 0x0200) {
+                device_descriptor_[2] = 0;
+                device_descriptor_[3] = 2;
+            }
             device_descriptor_[17] = 1;  // Only configuration index 0 is exported.
             if (!mediatek_) {
                 device_descriptor_[4] = 0xe0;
@@ -204,10 +224,13 @@ public:
             reset_controller_state(vendor);
             std::ostringstream summary;
             summary << "WinUSB radio: usb=" << std::hex << std::setfill('0') << std::setw(4) << identity_.vendor
-                    << ':' << std::setw(4) << identity_.product << " bcd=0x" << std::setw(4) << physical_bcd << std::dec
+                    << ':' << std::setw(4) << identity_.product << " cls=" << std::setw(2) << unsigned(physical_cls)
+                    << '/' << std::setw(2) << unsigned(physical_sub) << '/' << std::setw(2) << unsigned(physical_pro)
+                    << " bcd=0x" << std::setw(4) << physical_bcd << std::dec
                     << " pkt0=" << unsigned(physical_pkt0) << " speed=" << unsigned(speed) << "->" << identity_.speed
                     << " cfg=" << physical_config_size << "->" << configuration_.size()
-                    << " ifaces=" << identity_.interfaces.size();
+                    << " ifaces=" << physical_ifaces << "->" << identity_.interfaces.size()
+                    << " [" << phys_desc.str() << "]";
             std::cerr << summary.str() << '\n' << std::flush;
         } catch (...) {
             close();
@@ -281,6 +304,7 @@ public:
                 }
                 if (result.status || result.data.empty()) return result;
                 if (pipe == event_in_) {
+                    observe_hci_event_diagnostics(result.data);
                     if (const auto mfg = adapter::hci_local_version_manufacturer(result.data);
                         mfg && *mfg == adapter::mediatek_hci_company_id) {
                         mediatek_vendor_.store(true, std::memory_order_relaxed);
@@ -326,8 +350,9 @@ private:
             WinUsb_ResetPipe(usb_, ep);
             if (ep & 0x80) WinUsb_FlushPipe(usb_, ep);
         }
-        // Leave the Intel bootloader's HCI startup sequence to the Windows Bluetooth driver.
-        if (vendor == adapter::Vendor::intel) return;
+        // Leave non-MediaTek firmware boot/download startup sequences (Intel, Realtek, Qualcomm, CSR, etc.)
+        // to the Windows Bluetooth driver; only MediaTek needs pre-attach HCI_Reset draining.
+        if (vendor != adapter::Vendor::mediatek) return;
 
         ULONG timeout = 120;
         WinUsb_SetPipePolicy(usb_, event_in_, PIPE_TRANSFER_TIMEOUT, sizeof(timeout), &timeout);
@@ -475,6 +500,43 @@ private:
         }
     }
 
+    void observe_hci_event_diagnostics(Bytes data) noexcept {
+        if (data.size() < 3) return;
+        const std::uint8_t evt = data[0];
+        if (evt == 0x0e && data.size() >= 6) {
+            const auto op = usbip::little16(data, 3);
+            const auto rc = data[5];
+            if (op == 0x1001 && rc == 0x00 && data.size() >= 14 && hci_ver_logs_.fetch_add(1, std::memory_order_relaxed) < 4) {
+                const auto mfg = usbip::little16(data, 10);
+                const auto sub = usbip::little16(data, 12);
+                std::ostringstream line;
+                line << "HCI_VER mfg=0x" << std::hex << std::setfill('0') << std::setw(4) << mfg
+                     << " lmp=0x" << std::setw(2) << unsigned(data[9])
+                     << " sub=0x" << std::setw(4) << sub << '\n';
+                std::cerr << line.str() << std::flush;
+            } else if (rc != 0x00 && hci_err_logs_.fetch_add(1, std::memory_order_relaxed) < 16) {
+                std::ostringstream line;
+                line << "HCI_ERR op=0x" << std::hex << std::setfill('0') << std::setw(4) << op
+                     << " rc=0x" << std::setw(2) << unsigned(rc) << '\n';
+                std::cerr << line.str() << std::flush;
+            }
+        } else if (evt == 0x0f && data.size() >= 6 && data[2] != 0x00) {
+            if (hci_err_logs_.fetch_add(1, std::memory_order_relaxed) < 16) {
+                const auto op = usbip::little16(data, 4);
+                std::ostringstream line;
+                line << "HCI_STAT op=0x" << std::hex << std::setfill('0') << std::setw(4) << op
+                     << " rc=0x" << std::setw(2) << unsigned(data[2]) << '\n';
+                std::cerr << line.str() << std::flush;
+            }
+        } else if (evt == 0x03 && data.size() >= 13 && data[2] != 0x00) {
+            if (hci_err_logs_.fetch_add(1, std::memory_order_relaxed) < 16) {
+                std::ostringstream line;
+                line << "HCI_CONN rc=0x" << std::hex << std::setfill('0') << std::setw(2) << unsigned(data[2]) << '\n';
+                std::cerr << line.str() << std::flush;
+            }
+        }
+    }
+
     void close() {
         if (usb_) WinUsb_Free(usb_);
         if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
@@ -493,6 +555,8 @@ private:
     Buffer device_descriptor_, configuration_;
     bool mediatek_ = false;
     std::atomic<bool> mediatek_vendor_{false};
+    std::atomic<unsigned> hci_ver_logs_{0};
+    std::atomic<unsigned> hci_err_logs_{0};
     std::array<bool, 256> pipes_{};
     std::uint8_t event_in_ = 0, acl_in_ = 0, acl_out_ = 0;
     radio::Link link_;
@@ -639,14 +703,19 @@ private:
                 shutdown(socket_, SD_BOTH);
                 return;
             }
-            if (!startup && result.status != 0 && result.status != stopped && error_logs_ < 15) {
+            if (result.status != 0 && result.status != stopped && error_logs_ < 20) {
                 ++error_logs_;
                 const auto& setup = urb.setup;
                 std::ostringstream line;
                 line << "URB ep=" << urb.endpoint << (urb.read ? " IN" : " OUT") << " seq=" << urb.sequence;
                 if (urb.endpoint == 0) {
-                    line << " setup=" << std::hex << unsigned(setup[0]) << '/' << unsigned(setup[1])
-                         << " val=" << usbip::little16(setup, 2) << " idx=" << usbip::little16(setup, 4) << std::dec;
+                    line << " setup=" << std::hex << std::setfill('0') << std::setw(2) << unsigned(setup[0])
+                         << '/' << std::setw(2) << unsigned(setup[1])
+                         << " val=0x" << usbip::little16(setup, 2) << " idx=0x" << usbip::little16(setup, 4);
+                    if (!urb.read && setup[0] == 0x20 && setup[1] == 0x00 && job->data.size() >= 2) {
+                        line << " op=0x" << std::setw(4) << usbip::little16(job->data, 0);
+                    }
+                    line << std::dec;
                 }
                 line << " req=" << urb.length << " actual=" << result.bytes << " status=" << result.status
                      << " win32=" << result.win32_error << '\n';

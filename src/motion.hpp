@@ -6,6 +6,7 @@
 #include <iterator>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "sensor_service.hpp"
@@ -29,6 +30,47 @@ struct ImuFrame {
 };
 
 inline constexpr std::uint8_t sensor_header[] = {4, 0, 4, 0, 0x17, 0, 0, 0, 0x10, 0};
+inline constexpr std::uint8_t remotehid_header[] = {4, 0, 4, 0, 0x17, 0, 0, 8, 0, 0};
+inline constexpr std::uint8_t remotehid_default_device = 7;
+
+struct RemoteHidTarget {
+    std::uint8_t device_id = remotehid_default_device;
+    std::uint8_t side_flag = 0;  // 0 or 2 (2 * (side & 1))
+    constexpr bool operator==(const RemoteHidTarget&) const = default;
+};
+
+// Apple RemoteHID (HID over AACP, RTBuddy channel 0x00000800) used by H1 AirPods (AirPods 3, Pro 1, Max).
+inline std::vector<std::uint8_t> remotehid_host_connect(std::uint8_t generation, std::uint8_t side_flag = 0) {
+    std::vector<std::uint8_t> packet(std::begin(remotehid_header), std::end(remotehid_header));
+    const std::uint8_t body[] = {
+        0x08, 0x00,                                        // body length = 8 bytes
+        0x00, generation, 0x00, static_cast<std::uint8_t>(side_flag & 0x02u),
+        0x00, 0x02, 0x00, 0x00,                            // device=0, len=4, kind=0 (HostConnect)
+    };
+    packet.insert(packet.end(), std::begin(body), std::end(body));
+    return packet;
+}
+
+inline std::vector<std::uint8_t> remotehid_set_report(std::uint8_t device_id, std::uint8_t side_flag,
+                                                      std::uint32_t interval_us, std::uint8_t generation) {
+    std::vector<std::uint8_t> packet(std::begin(remotehid_header), std::end(remotehid_header));
+    const std::uint32_t header = (static_cast<std::uint32_t>(device_id & 0x3fu)) | (10u << 7) | (3u << 17);
+    const std::uint8_t body[] = {
+        0x0e, 0x00,                                        // body length = 14 bytes
+        0x00, generation, 0x00, static_cast<std::uint8_t>(side_flag & 0x02u),
+        static_cast<std::uint8_t>(header & 0xffu),
+        static_cast<std::uint8_t>((header >> 8) & 0xffu),
+        static_cast<std::uint8_t>((header >> 16) & 0xffu),
+        static_cast<std::uint8_t>((header >> 24) & 0xffu),
+        0x02, 0x01,                                        // Feature Report (2), Report ID 1 (Report Interval)
+        static_cast<std::uint8_t>(interval_us & 0xffu),
+        static_cast<std::uint8_t>((interval_us >> 8) & 0xffu),
+        static_cast<std::uint8_t>((interval_us >> 16) & 0xffu),
+        static_cast<std::uint8_t>((interval_us >> 24) & 0xffu),
+    };
+    packet.insert(packet.end(), std::begin(body), std::end(body));
+    return packet;
+}
 
 // The documented SensorDataWX service setting uses microseconds. An interval of zero stops it.
 inline std::vector<std::uint8_t> service_request(std::uint8_t service, std::uint32_t interval,
@@ -97,10 +139,15 @@ inline double q15(Bytes data) {
     return s16(data) / 32768.0;
 }
 
-inline std::optional<ImuFrame> decode_imu_frame_block(std::uint64_t service, Bytes block) {
-    if (service > 255 || !valid_sensor_service(static_cast<std::uint8_t>(service)) ||
-        block.size() < 58 || block.size() > 128 ||
-        block[0] != 1 || block[9] != 3) return std::nullopt;
+inline std::optional<ImuFrame> decode_imu_frame_block(std::uint64_t service, Bytes block,
+                                                      bool remotehid = false) {
+    if (!remotehid) {
+        if (service > 255 || !valid_sensor_service(static_cast<std::uint8_t>(service)) ||
+            block.size() < 58 || block.size() > 128 ||
+            block[0] != 1 || block[9] != 3) return std::nullopt;
+    } else {
+        if (block.size() < 58 || block.size() > 128 || block[0] != 1) return std::nullopt;
+    }
 
     const int x_i = s16(block.subspan(20, 2));
     const int y_i = s16(block.subspan(22, 2));
@@ -108,11 +155,15 @@ inline std::optional<ImuFrame> decode_imu_frame_block(std::uint64_t service, Byt
     const int gx = s16(block.subspan(44, 2));
     const int gy = s16(block.subspan(46, 2));
     const int gz = s16(block.subspan(48, 2));
+    const double g_sq = double(gx) * gx + double(gy) * gy + double(gz) * gz;
+    if (remotehid && (g_sq < 250000.0 || g_sq > 2250000.0)) {
+        // Guard against non-devmotion6 RemoteHID input reports that lack a ~1 g gravity vector.
+        return std::nullopt;
+    }
     if (x_i == 0 && y_i == 0 && z_i == 0) {
-        // Right after starting SensorDataWX, AirPods can emit several frames where
+        // Right after starting motion streaming, AirPods can emit several frames where
         // the quaternion fields are still zero while gravity (bytes 44..49, milli-g)
         // is already non-vertical. Reject uninitialized zero-quaternion frames.
-        const double g_sq = double(gx) * gx + double(gy) * gy + double(gz) * gz;
         if (g_sq >= 250000.0 && gz > -0.75 * std::sqrt(g_sq)) return std::nullopt;
     }
 
@@ -174,7 +225,71 @@ inline std::optional<Rotation> decode_compact_report(Bytes data) {
     return frame ? std::optional{frame->rotation} : std::nullopt;
 }
 
+inline std::optional<RemoteHidTarget> find_remotehid_devmotion6(Bytes data) {
+    if (data.size() < 16 || !std::equal(std::begin(remotehid_header), std::end(remotehid_header), data.begin()))
+        return std::nullopt;
+    const auto body_len = std::size_t(data[10] | (unsigned(data[11]) << 8));
+    if (body_len < 4 || body_len > data.size() - 12) return std::nullopt;
+    const Bytes body = data.subspan(12, body_len);
+    if (body[0] != 0) return std::nullopt;
+    const std::uint8_t side_flag = static_cast<std::uint8_t>(body[3] & 0x02u);
+
+    constexpr std::string_view marker = "devmotion6";
+    for (std::size_t pos = 4; pos + 4 <= body.size();) {
+        const std::uint32_t h = u32(body.subspan(pos, 4));
+        const std::uint8_t dev_id = static_cast<std::uint8_t>(h & 0x3fu);
+        const std::size_t sub_len = (h >> 7) & 0x3ffu;
+        const unsigned kind = (h >> 17) & 0x7u;
+        if (sub_len < 4 || sub_len > body.size() - pos) break;
+        if (kind == 0 && dev_id != 0 && sub_len > 4 + marker.size()) {
+            const Bytes payload = body.subspan(pos + 4, sub_len - 4);
+            const std::string_view text(reinterpret_cast<const char*>(payload.data()), payload.size());
+            if (text.find(marker) != std::string_view::npos) {
+                return RemoteHidTarget{dev_id, side_flag};
+            }
+        }
+        pos += sub_len;
+    }
+    return std::nullopt;
+}
+
+inline std::vector<ImuFrame> decode_remotehid_imu_frames(Bytes data,
+                                                         std::optional<std::uint8_t> expected_device = std::nullopt) {
+    if (data.size() < 16 || !std::equal(std::begin(remotehid_header), std::end(remotehid_header), data.begin()))
+        return {};
+    const auto body_len = std::size_t(data[10] | (unsigned(data[11]) << 8));
+    if (body_len < 4 || body_len > data.size() - 12) return {};
+    const Bytes body = data.subspan(12, body_len);
+    if (body[0] != 0) return {};
+
+    std::vector<ImuFrame> samples;
+    for (std::size_t pos = 4; pos + 4 <= body.size();) {
+        const std::uint32_t h = u32(body.subspan(pos, 4));
+        const std::uint8_t dev_id = static_cast<std::uint8_t>(h & 0x3fu);
+        const std::size_t sub_len = (h >> 7) & 0x3ffu;
+        const unsigned kind = (h >> 17) & 0x7u;
+        const bool has_ts = (h & (1u << 20)) != 0;
+        const bool is_resp = (h & (1u << 21)) != 0;
+        const bool has_status = (h & (1u << 22)) != 0;
+        if (sub_len < 4 || sub_len > body.size() - pos) break;
+        const Bytes sub = body.subspan(pos, sub_len);
+        pos += sub_len;
+
+        if (kind != 2 || is_resp || has_status) continue;
+        if (expected_device && dev_id != *expected_device) continue;
+        const std::size_t data_offset = has_ts ? 13u : 5u;
+        if (sub.size() < data_offset + 58u || sub[4] != 0x00) continue;
+        if (const auto sample = decode_imu_frame_block(remotehid_service_marker, sub.subspan(data_offset), true)) {
+            samples.push_back(*sample);
+        }
+    }
+    return samples;
+}
+
 inline std::vector<ImuFrame> decode_imu_frames(Bytes data) {
+    if (data.size() >= 16 && std::equal(std::begin(remotehid_header), std::end(remotehid_header), data.begin())) {
+        return decode_remotehid_imu_frames(data);
+    }
     if (data.size() < 12 || !std::equal(std::begin(sensor_header), std::end(sensor_header), data.begin()))
         return {};
     const auto size = std::size_t(data[10] | (unsigned(data[11]) << 8));

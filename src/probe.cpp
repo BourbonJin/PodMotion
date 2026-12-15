@@ -86,13 +86,24 @@ int probe(std::uint64_t address, int seconds, std::uint8_t service, bool csv, HA
                            << ", max change: " << std::setprecision(1) << max_change << " deg";
         status << '\n' << std::flush;
     };
+    std::size_t remotehid_samples = 0;
+    std::optional<motion::Rotation> first_remotehid{};
     while (Clock::now() < until) {
         const auto packet = stream.receive(buffer, 250);
         if (!packet.empty()) {
             ++aap_packets;
+            if (const auto rh = motion::find_remotehid_devmotion6(packet); rh && !stream.remotehid_active()) {
+                stream.enable_remotehid(*rh);
+                status << "RemoteHID devmotion6 detected (device " << unsigned(rh->device_id)
+                       << ", side " << unsigned((rh->side_flag >> 1) & 1u) << "); streaming requested.\n" << std::flush;
+            }
             for (const auto& rotation : motion::decode(packet)) {
                 ++sample_count;
-                if (rotation.service < per_service.size()) {
+                if (rotation.service == motion::remotehid_service_marker) {
+                    ++remotehid_samples;
+                    if (!first_remotehid) first_remotehid = rotation;
+                    max_change = std::max(max_change, motion::separation_deg(*first_remotehid, rotation));
+                } else if (rotation.service < per_service.size()) {
                     ++per_service[rotation.service];
                     auto& first = first_by_service[rotation.service];
                     if (!first) first = rotation;
@@ -118,6 +129,7 @@ int probe(std::uint64_t address, int seconds, std::uint8_t service, bool csv, HA
     for (std::size_t id : {std::size_t(6), std::size_t(14), std::size_t(15), std::size_t(16)}) {
         if (id < per_service.size() && per_service[id]) status << "Service " << id << ": " << per_service[id] << " samples\n";
     }
+    if (remotehid_samples) status << "RemoteHID (devmotion6): " << remotehid_samples << " samples\n";
     if (!sample_count) {
         std::cerr << "No supported pose reports decoded. AAP access alone does not confirm motion support.\n";
         return 2;
@@ -162,6 +174,11 @@ int inspect_aap(std::uint64_t address, int seconds, std::uint8_t service, HANDLE
         const auto packet = stream.receive(buffer, 250);
         if (packet.empty()) continue;
         ++total;
+        if (const auto rh = motion::find_remotehid_devmotion6(packet); rh && !stream.remotehid_active()) {
+            stream.enable_remotehid(*rh);
+            std::cout << "  -> RemoteHID devmotion6 discovered (dev=" << unsigned(rh->device_id)
+                      << ", side=" << unsigned((rh->side_flag >> 1) & 1u) << "); SetReport sent.\n" << std::flush;
+        }
         const auto decoded_now = motion::decode(packet);
         decoded += decoded_now.size();
         const std::uint16_t opcode = packet.size() >= 6
@@ -184,50 +201,74 @@ int inspect_aap(std::uint64_t address, int seconds, std::uint8_t service, HANDLE
                 std::cout << (i > 6 ? " " : "") << std::hex << std::setw(2) << unsigned(packet[i]);
             }
             std::cout << std::dec;
-            motion::Bytes body = packet.subspan(12);
-            int field_count = 0;
-            while (!body.empty() && field_count < 10) {
-                const auto f = motion::read_field(body);
-                if (!f) { std::cout << " [pb-err rem=" << body.size() << "]"; break; }
-                ++field_count;
-                std::cout << " f" << f->number << "(w" << f->wire << ")=";
-                if (f->wire == 0) {
-                    std::cout << f->value;
-                } else if (f->wire == 2) {
-                    std::cout << "len(" << f->bytes.size() << ")";
-                    if (f->number == 3 || f->number == 4 || f->number == 8 || f->number == 9) {
-                        motion::Bytes nested = f->bytes;
-                        if (f->number == 9 && nested.size() <= 8) {
-                            std::cout << "[";
-                            for (std::size_t b = 0; b < nested.size(); ++b) {
-                                std::cout << (b ? " " : "") << std::hex << std::setw(2) << unsigned(nested[b]);
-                            }
-                            std::cout << std::dec << "]";
-                        } else {
-                            std::cout << "{";
-                            int nf_count = 0;
-                            while (!nested.empty() && nf_count < 6) {
-                                const auto nf = motion::read_field(nested);
-                                if (!nf) break;
-                                if (nf_count++) std::cout << ",";
-                                std::cout << "f" << nf->number << "(w" << nf->wire << ")=";
-                                if (nf->wire == 0) std::cout << nf->value;
-                                else if (nf->wire == 2) {
-                                    std::cout << "len(" << nf->bytes.size() << ")";
-                                    if (nf->bytes.size() >= 10) {
-                                        std::cout << "[";
-                                        for (std::size_t b = 0; b < std::min<std::size_t>(nf->bytes.size(), 12); ++b) {
-                                            std::cout << (b ? " " : "") << std::hex << std::setw(2) << unsigned(nf->bytes[b]);
-                                        }
-                                        std::cout << std::dec << "]";
-                                    }
-                                } else std::cout << "?";
-                            }
-                            std::cout << "}";
-                        }
+            if (packet.size() >= 16 &&
+                std::equal(std::begin(motion::remotehid_header), std::end(motion::remotehid_header), packet.begin())) {
+                const auto body_len = std::size_t(packet[10] | (unsigned(packet[11]) << 8));
+                if (body_len >= 4 && body_len <= packet.size() - 12) {
+                    const auto body = packet.subspan(12, body_len);
+                    std::cout << " [RemoteHID v=" << unsigned(body[0]) << " gen=" << unsigned(body[1])
+                              << " side=" << unsigned((body[3] >> 1) & 1u);
+                    for (std::size_t pos = 4; pos + 4 <= body.size();) {
+                        const auto h = motion::u32(body.subspan(pos, 4));
+                        const unsigned dev_id = h & 0x3fu;
+                        const std::size_t sub_len = (h >> 7) & 0x3ffu;
+                        const unsigned kind = (h >> 17) & 0x7u;
+                        const unsigned ts = (h >> 20) & 1u;
+                        const unsigned resp = (h >> 21) & 1u;
+                        if (sub_len < 4 || sub_len > body.size() - pos) break;
+                        std::cout << " sub(dev=" << dev_id << ",k=" << kind << ",len=" << sub_len
+                                  << ",ts=" << ts << ",r=" << resp << ")";
+                        pos += sub_len;
                     }
-                } else {
-                    std::cout << "?";
+                    if (!decoded_now.empty()) std::cout << " decoded=" << decoded_now.size();
+                    std::cout << "]";
+                }
+            } else {
+                motion::Bytes body = packet.subspan(12);
+                int field_count = 0;
+                while (!body.empty() && field_count < 10) {
+                    const auto f = motion::read_field(body);
+                    if (!f) { std::cout << " [pb-err rem=" << body.size() << "]"; break; }
+                    ++field_count;
+                    std::cout << " f" << f->number << "(w" << f->wire << ")=";
+                    if (f->wire == 0) {
+                        std::cout << f->value;
+                    } else if (f->wire == 2) {
+                        std::cout << "len(" << f->bytes.size() << ")";
+                        if (f->number == 3 || f->number == 4 || f->number == 8 || f->number == 9) {
+                            motion::Bytes nested = f->bytes;
+                            if (f->number == 9 && nested.size() <= 8) {
+                                std::cout << "[";
+                                for (std::size_t b = 0; b < nested.size(); ++b) {
+                                    std::cout << (b ? " " : "") << std::hex << std::setw(2) << unsigned(nested[b]);
+                                }
+                                std::cout << std::dec << "]";
+                            } else {
+                                std::cout << "{";
+                                int nf_count = 0;
+                                while (!nested.empty() && nf_count < 6) {
+                                    const auto nf = motion::read_field(nested);
+                                    if (!nf) break;
+                                    if (nf_count++) std::cout << ",";
+                                    std::cout << "f" << nf->number << "(w" << nf->wire << ")=";
+                                    if (nf->wire == 0) std::cout << nf->value;
+                                    else if (nf->wire == 2) {
+                                        std::cout << "len(" << nf->bytes.size() << ")";
+                                        if (nf->bytes.size() >= 10) {
+                                            std::cout << "[";
+                                            for (std::size_t b = 0; b < std::min<std::size_t>(nf->bytes.size(), 12); ++b) {
+                                                std::cout << (b ? " " : "") << std::hex << std::setw(2) << unsigned(nf->bytes[b]);
+                                            }
+                                            std::cout << std::dec << "]";
+                                        }
+                                    } else std::cout << "?";
+                                }
+                                std::cout << "}";
+                            }
+                        }
+                    } else {
+                        std::cout << "?";
+                    }
                 }
             }
         }

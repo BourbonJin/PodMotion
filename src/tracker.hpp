@@ -55,6 +55,9 @@ public:
     void select_service(std::uint8_t service);
     void set_interval(std::uint32_t interval_us);
     void nudge_service();
+    void request_remotehid_devices();
+    void enable_remotehid(motion::RemoteHidTarget target);
+    bool remotehid_active() const { return remotehid_target_.has_value(); }
     std::uint8_t service() const { return service_; }
     std::uint32_t interval_us() const { return interval_us_; }
     motion::Bytes receive(std::span<std::uint8_t> buffer, DWORD timeout_ms);
@@ -67,6 +70,8 @@ private:
     std::uint8_t service_;
     std::uint32_t interval_us_ = default_sample_interval_us;
     std::uint8_t sequence_ = 1;
+    std::optional<motion::RemoteHidTarget> remotehid_target_{};
+    std::uint8_t remotehid_gen_ = 0;
 };
 
 enum class State { centering, waiting, tracking };

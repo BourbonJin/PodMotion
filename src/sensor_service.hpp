@@ -6,6 +6,8 @@
 #include <cstdint>
 
 namespace motion {
+inline constexpr std::uint8_t remotehid_service_marker = 128;
+
 inline constexpr bool valid_sensor_service(std::uint8_t service) {
     return service == 6 || service == 14 || service == 15 || service == 16;
 }
@@ -34,7 +36,7 @@ public:
     std::size_t attempt_index() const { return index_; }
 
     bool accept_frame(std::uint8_t frame_service) {
-        if (!valid_sensor_service(frame_service)) return false;
+        if (!valid_sensor_service(frame_service) && frame_service != remotehid_service_marker) return false;
         if (!locked_) {
             active_ = frame_service;
             locked_ = true;

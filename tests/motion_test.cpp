@@ -699,7 +699,7 @@ int main() {
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
               diag_text.find(L"target=60 Hz") != std::wstring::npos &&
               diag_text.find(L"[sendto_err=10013]") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.5") != std::wstring::npos,
+              diag_text.find(L"PodMotion v0.3.6") != std::wstring::npos,
               "diagnostic summary is pure English ASCII, strips PII, and exposes target rate and UDP error");
         check(diag_text.find(L"ServiceLogTail:") != std::wstring::npos &&
               diag_text.find(L"usb=8087:0026 status=0x180200A prob=10") != std::wstring::npos &&
@@ -928,6 +928,83 @@ int main() {
               "canonical_release_url rejects unsafe tag characters");
         check(!update_check::extract_release_tag(R"({"name":"no-tag"})").has_value(),
               "extract_release_tag returns nullopt when tag_name is absent");
+    }
+
+    // Apple RemoteHID (0x00000800) protocol: AirPods 3 / H1 HostConnect, SetReport, DeviceConnect, InputReport
+    {
+        // 1) Exact wire bytes for HostConnect (20 bytes) and SetReport (26 bytes)
+        const auto hc = motion::remotehid_host_connect(1, 0);
+        const std::array<std::uint8_t, 20> expected_hc{
+            0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x08, 0x00, 0x00,
+            0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00
+        };
+        check(std::ranges::equal(hc, expected_hc), "RemoteHID HostConnect matches exact wire format");
+        bool starts = true;
+        check(aap::allowed_request(hc, &starts) && !starts, "aap::allowed_request permits RemoteHID HostConnect");
+
+        const auto sr = motion::remotehid_set_report(7, 0, 10'000, 2);
+        const std::array<std::uint8_t, 26> expected_sr{
+            0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x08, 0x00, 0x00,
+            0x0e, 0x00, 0x00, 0x02, 0x00, 0x00, 0x07, 0x05, 0x06, 0x00,
+            0x02, 0x01, 0x10, 0x27, 0x00, 0x00
+        };
+        check(std::ranges::equal(sr, expected_sr), "RemoteHID SetReport(dev=7, 10000us) matches exact wire format");
+        check(aap::allowed_request(sr, &starts) && starts, "aap::allowed_request permits RemoteHID SetReport start");
+        const auto sr_stop = motion::remotehid_set_report(7, 2, 0, 3);
+        check(aap::allowed_request(sr_stop, &starts) && !starts, "aap::allowed_request permits RemoteHID SetReport stop");
+        check(!aap::allowed_request(motion::remotehid_set_report(0, 0, 20'000, 1)),
+              "aap::allowed_request rejects RemoteHID SetReport with device_id=0");
+        check(!aap::allowed_request(motion::remotehid_set_report(7, 0, 5'000, 1)),
+              "aap::allowed_request rejects RemoteHID SetReport with interval < 10000us");
+
+        // 2) DeviceConnect discovery for "devmotion6"
+        std::vector<std::uint8_t> dev_connect(std::begin(motion::remotehid_header), std::end(motion::remotehid_header));
+        const std::string plist = "<plist><key>Product</key><string>devmotion6</string></plist>";
+        const std::size_t sub_len = 4 + plist.size();
+        const std::size_t body_len = 4 + sub_len;
+        dev_connect.push_back(static_cast<std::uint8_t>(body_len & 0xff));
+        dev_connect.push_back(static_cast<std::uint8_t>((body_len >> 8) & 0xff));
+        dev_connect.insert(dev_connect.end(), {0x00, 0x01, 0x00, 0x02});  // side=1 -> side_flag=2
+        const std::uint32_t dc_h = 7u | (static_cast<std::uint32_t>(sub_len) << 7) | (0u << 17);
+        dev_connect.push_back(static_cast<std::uint8_t>(dc_h & 0xff));
+        dev_connect.push_back(static_cast<std::uint8_t>((dc_h >> 8) & 0xff));
+        dev_connect.push_back(static_cast<std::uint8_t>((dc_h >> 16) & 0xff));
+        dev_connect.push_back(static_cast<std::uint8_t>((dc_h >> 24) & 0xff));
+        dev_connect.insert(dev_connect.end(), plist.begin(), plist.end());
+        const auto found_rh = motion::find_remotehid_devmotion6(dev_connect);
+        check(found_rh && found_rh->device_id == 7 && found_rh->side_flag == 2,
+              "find_remotehid_devmotion6 extracts device_id and side_flag from DeviceConnect");
+
+        // 3) InputReport (kind=2, with bit-20 u64 timestamp) decoding into ImuFrame
+        std::vector<std::uint8_t> ir(std::begin(motion::remotehid_header), std::end(motion::remotehid_header));
+        const std::size_t ir_sub_len = 13 + 58;
+        const std::size_t ir_body_len = 4 + ir_sub_len;
+        ir.push_back(static_cast<std::uint8_t>(ir_body_len & 0xff));
+        ir.push_back(static_cast<std::uint8_t>((ir_body_len >> 8) & 0xff));
+        ir.insert(ir.end(), {0x00, 0x05, 0x00, 0x00});
+        const std::uint32_t ir_h = 7u | (static_cast<std::uint32_t>(ir_sub_len) << 7) | (2u << 17) | (1u << 20);
+        ir.push_back(static_cast<std::uint8_t>(ir_h & 0xff));
+        ir.push_back(static_cast<std::uint8_t>((ir_h >> 8) & 0xff));
+        ir.push_back(static_cast<std::uint8_t>((ir_h >> 16) & 0xff));
+        ir.push_back(static_cast<std::uint8_t>((ir_h >> 24) & 0xff));
+        ir.push_back(0x00);  // Input Report type
+        for (int i = 0; i < 8; ++i) ir.push_back(static_cast<std::uint8_t>(i));  // u64 timestamp
+        std::array<std::uint8_t, 58> blk{};
+        blk[0] = 1;
+        blk[9] = 2;  // verify RemoteHID does not require H2 byte[9]==3
+        blk[20] = 0x00; blk[21] = 0x20;  // x_q15 = +8192 (+0.25)
+        blk[48] = static_cast<std::uint8_t>(static_cast<std::uint16_t>(-1000) & 0xff);
+        blk[49] = static_cast<std::uint8_t>((static_cast<std::uint16_t>(-1000) >> 8) & 0xff);  // gz = -1g
+        ir.insert(ir.end(), blk.begin(), blk.end());
+        const auto rh_frames = motion::decode_imu_frames(ir);
+        check(rh_frames.size() == 1 && rh_frames[0].rotation.service == motion::remotehid_service_marker &&
+              std::abs(rh_frames[0].rotation.x - 0.25) < 1e-4 && rh_frames[0].gravity[2] == -1000,
+              "decode_imu_frames decodes RemoteHID devmotion6 InputReport with timestamp");
+
+        motion::ServiceProbe rh_probe(16);
+        check(rh_probe.accept_frame(motion::remotehid_service_marker) && rh_probe.locked() &&
+              rh_probe.current() == motion::remotehid_service_marker,
+              "ServiceProbe locks cleanly onto RemoteHID frames");
     }
 
     std::cout << "PodMotion SensorDataWX, UDP JSON telemetry, privacy redaction, and pose checks passed.\n";

@@ -110,9 +110,46 @@ std::vector<std::vector<std::uint8_t>> build_corpus() {
         0x01,0x00,0x07,0x00,0x02,0x00,0xf1,0xfe,0xaf,0x03,0x44,0x01,0x21,0x14,0xc8,0x38,0xf5,0x8c,0x00,0x00
     };
 
+    // RemoteHID (0x00000800) DeviceConnect + InputReport seeds for AirPods 3 / H1 fuzzing.
+    std::vector<std::uint8_t> rh_connect(std::begin(motion::remotehid_header), std::end(motion::remotehid_header));
+    const std::string rh_plist = "<string>devmotion6</string>";
+    const std::size_t rh_c_sub = 4 + rh_plist.size();
+    const std::size_t rh_c_body = 4 + rh_c_sub;
+    rh_connect.push_back(static_cast<std::uint8_t>(rh_c_body & 0xff));
+    rh_connect.push_back(static_cast<std::uint8_t>((rh_c_body >> 8) & 0xff));
+    rh_connect.insert(rh_connect.end(), {0x00, 0x01, 0x00, 0x00});
+    const std::uint32_t rh_ch = 7u | (static_cast<std::uint32_t>(rh_c_sub) << 7);
+    rh_connect.insert(rh_connect.end(), {
+        static_cast<std::uint8_t>(rh_ch & 0xff), static_cast<std::uint8_t>((rh_ch >> 8) & 0xff),
+        static_cast<std::uint8_t>((rh_ch >> 16) & 0xff), static_cast<std::uint8_t>((rh_ch >> 24) & 0xff)
+    });
+    rh_connect.insert(rh_connect.end(), rh_plist.begin(), rh_plist.end());
+
+    std::vector<std::uint8_t> rh_input(std::begin(motion::remotehid_header), std::end(motion::remotehid_header));
+    const std::size_t rh_i_sub = 13 + 58;
+    const std::size_t rh_i_body = 4 + rh_i_sub;
+    rh_input.push_back(static_cast<std::uint8_t>(rh_i_body & 0xff));
+    rh_input.push_back(static_cast<std::uint8_t>((rh_i_body >> 8) & 0xff));
+    rh_input.insert(rh_input.end(), {0x00, 0x02, 0x00, 0x00});
+    const std::uint32_t rh_ih = 7u | (static_cast<std::uint32_t>(rh_i_sub) << 7) | (2u << 17) | (1u << 20);
+    rh_input.insert(rh_input.end(), {
+        static_cast<std::uint8_t>(rh_ih & 0xff), static_cast<std::uint8_t>((rh_ih >> 8) & 0xff),
+        static_cast<std::uint8_t>((rh_ih >> 16) & 0xff), static_cast<std::uint8_t>((rh_ih >> 24) & 0xff),
+        0x00, 0, 0, 0, 0, 0, 0, 0, 0
+    });
+    std::array<std::uint8_t, 58> rh_blk{};
+    rh_blk[0] = 1;
+    rh_blk[20] = 0x00; rh_blk[21] = 0x10;
+    rh_blk[48] = 0x18; rh_blk[49] = 0xfc;  // -1000 milli-g
+    rh_input.insert(rh_input.end(), rh_blk.begin(), rh_blk.end());
+
     return {
         pose,
         compact_pose,
+        rh_connect,
+        rh_input,
+        motion::remotehid_host_connect(1),
+        motion::remotehid_set_report(7, 0, 20'000, 2),
         battery,
         motion::service_request(16, 20'000, 1),
         std::vector<std::uint8_t>(aap::hello.begin(), aap::hello.end()),
@@ -198,6 +235,7 @@ int main(int argc, char** argv) {
                   "6-DOF Z-axis estimator stays finite and within physical bounds");
         }
 
+        (void)motion::find_remotehid_devmotion6(bytes);
         (void)airpods::update_battery(bytes, battery);
         check(!battery.left || *battery.left <= 100, "left battery stays in bounds");
         check(!battery.right || *battery.right <= 100, "right battery stays in bounds");
@@ -206,7 +244,8 @@ int main(int argc, char** argv) {
         bool starts = false;
         if (aap::allowed_request(bytes, &starts)) {
             const auto sz = bytes.size();
-            check(sz == 10 || sz == 14 || sz == 16 || sz == 27, "allowlisted AAP request has expected fixed size");
+            check(sz == 10 || sz == 14 || sz == 16 || sz == 20 || sz == 26 || sz == 27,
+                  "allowlisted AAP request has expected fixed size");
         }
 
         (void)usbip::operation(bytes);

@@ -921,6 +921,25 @@ public:
                 const auto pre_existing_virtual = snapshot_virtual_bt_instances(instance);
                 bool ready = false;
                 ULONGLONG ready_since = 0;
+                std::size_t logged_relay_offset = 0;
+                const auto flush_relay_diagnostics = [&](std::string_view relay_output) {
+                    if (logged_relay_offset >= relay_output.size()) return;
+                    const auto chunk = relay_output.substr(logged_relay_offset);
+                    const auto last_nl = chunk.rfind('\n');
+                    if (last_nl == std::string_view::npos) return;
+                    const auto complete = chunk.substr(0, last_nl + 1);
+                    logged_relay_offset += complete.size();
+                    std::size_t pos = 0;
+                    while (pos < complete.size()) {
+                        const auto end = complete.find('\n', pos);
+                        auto line = complete.substr(pos, end - pos);
+                        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+                        if (line.starts_with("WinUSB radio:") || line.starts_with("URB ") || line.starts_with("HCI_")) {
+                            log << line << '\n' << std::flush;
+                        }
+                        pos = end + 1;
+                    }
+                };
                 const auto attempt_started = GetTickCount64();
                 auto last_ready = attempt_started;
                 status_writer.publish(backend_status::Phase::enumerating, "attaching-usbip", 0, failures, true);
@@ -959,10 +978,12 @@ public:
                                 std::filesystem::remove(reboot_pending, ec);
                                 std::filesystem::remove(oem_reboot_pending, ec);
                                 status_writer.publish(backend_status::Phase::ready, "bluetooth-ready", attached_port, failures);
+                                flush_relay_diagnostics(relay_output);
                                 log << "Bluetooth adapter is ready\n" << std::flush;
                                 ready = true;
                                 startup_reset_available = false;
                             }
+                            if (ready) flush_relay_diagnostics(relay_output);
                             if (ready && now - attempt_started >= 60000) failures = 0;
                         } else {
                             if (ready) {
@@ -1122,7 +1143,7 @@ public:
             if (!raw_log) throw std::runtime_error("Cannot open the radio service log");
             TimestampedLogBuf ts_buf(raw_log.rdbuf());
             std::ostream log(&ts_buf);
-            log << "PodMotionRadioService v0.3.5 starting (online_activation="
+            log << "PodMotionRadioService v0.3.6 starting (online_activation="
                 << (try_online_activation ? 1 : 0) << ")\n" << std::flush;
             report(SERVICE_RUNNING);
             try { RadioManager{}.run(events_, log, try_online_activation); }

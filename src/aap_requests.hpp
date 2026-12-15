@@ -35,6 +35,40 @@ inline bool valid_service_request(motion::Bytes packet, bool* active_stream = nu
     return true;
 }
 
+inline bool valid_remotehid_request(motion::Bytes packet, bool* active_stream = nullptr) {
+    if (packet.size() < 20 ||
+        !std::equal(std::begin(motion::remotehid_header), std::end(motion::remotehid_header), packet.begin())) {
+        return false;
+    }
+    if (packet[12] != 0 || packet[14] != 0 || (packet[15] & ~0x02u) != 0) return false;
+    // HostConnect: 20 bytes total, body_len=8, sub-packet header 0x00000200 (dev=0, len=4, kind=0).
+    if (packet.size() == 20) {
+        if (packet[10] != 0x08 || packet[11] != 0x00) return false;
+        if (packet[16] != 0x00 || packet[17] != 0x02 || packet[18] != 0x00 || packet[19] != 0x00) return false;
+        if (active_stream) *active_stream = false;
+        return true;
+    }
+    // SetReport (Feature Report 1 = Report Interval): 26 bytes total, body_len=14.
+    if (packet.size() == 26) {
+        if (packet[10] != 0x0e || packet[11] != 0x00) return false;
+        const std::uint32_t h = std::uint32_t(packet[16]) |
+                                (std::uint32_t(packet[17]) << 8) |
+                                (std::uint32_t(packet[18]) << 16) |
+                                (std::uint32_t(packet[19]) << 24);
+        const std::uint8_t dev_id = static_cast<std::uint8_t>(h & 0x3fu);
+        if (dev_id == 0 || (h & ~0x3fu) != ((10u << 7) | (3u << 17))) return false;
+        if (packet[20] != 0x02 || packet[21] != 0x01) return false;
+        const std::uint32_t interval = std::uint32_t(packet[22]) |
+                                       (std::uint32_t(packet[23]) << 8) |
+                                       (std::uint32_t(packet[24]) << 16) |
+                                       (std::uint32_t(packet[25]) << 24);
+        if (interval != 0 && (interval < 10'000 || interval > 100'000)) return false;
+        if (active_stream) *active_stream = interval != 0;
+        return true;
+    }
+    return false;
+}
+
 inline bool allowed_request(motion::Bytes packet, bool* starts_stream = nullptr) {
     if (starts_stream) *starts_stream = false;
     if (std::ranges::equal(packet, hello) ||
@@ -42,6 +76,6 @@ inline bool allowed_request(motion::Bytes packet, bool* starts_stream = nullptr)
         std::ranges::equal(packet, notifications)) {
         return true;
     }
-    return valid_service_request(packet, starts_stream);
+    return valid_service_request(packet, starts_stream) || valid_remotehid_request(packet, starts_stream);
 }
 }  // namespace aap

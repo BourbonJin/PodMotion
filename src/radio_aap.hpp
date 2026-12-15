@@ -12,7 +12,7 @@ using usbip::Buffer;
 using usbip::Bytes;
 using usbip::little16;
 
-inline constexpr std::uint16_t signaling_cid = 1, aap_psm = 0x1001, preferred_mtu = 1691;
+inline constexpr std::uint16_t signaling_cid = 1, aap_psm = 0x1001, preferred_mtu = 2582;
 
 inline void add_le16(Buffer& data, std::uint16_t value) {
     data.push_back(static_cast<std::uint8_t>(value));

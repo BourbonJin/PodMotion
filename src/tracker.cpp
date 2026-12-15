@@ -233,8 +233,14 @@ Stream::Stream(std::uint64_t address, std::uint8_t service, HANDLE stop, std::ui
 }
 
 Stream::~Stream() {
-    try { send_packet(motion::service_request(service_, 0, ++sequence_), nullptr); }
-    catch (const std::exception&) { /* Closing the endpoint also releases the AAP channel. */ }
+    try {
+        if (remotehid_target_) {
+            send_packet(motion::remotehid_set_report(remotehid_target_->device_id,
+                                                     remotehid_target_->side_flag, 0, ++remotehid_gen_), nullptr);
+        } else {
+            send_packet(motion::service_request(service_, 0, ++sequence_), nullptr);
+        }
+    } catch (const std::exception&) { /* Closing the endpoint also releases the AAP channel. */ }
     CloseHandle(channel_);
     CloseHandle(io_event_);
 }
@@ -250,11 +256,30 @@ void Stream::set_interval(std::uint32_t next_interval_us) {
     const auto clamped = sanitize_interval_us(next_interval_us);
     if (clamped == interval_us_) return;
     interval_us_ = clamped;
-    send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
+    if (remotehid_target_) {
+        send_packet(motion::remotehid_set_report(remotehid_target_->device_id,
+                                                 remotehid_target_->side_flag, interval_us_, ++remotehid_gen_), stop_);
+    } else {
+        send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
+    }
 }
 
 void Stream::nudge_service() {
-    send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
+    if (remotehid_target_) {
+        send_packet(motion::remotehid_set_report(remotehid_target_->device_id,
+                                                 remotehid_target_->side_flag, interval_us_, ++remotehid_gen_), stop_);
+    } else {
+        send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
+    }
+}
+
+void Stream::request_remotehid_devices() {
+    send_packet(motion::remotehid_host_connect(++remotehid_gen_, 0), stop_);
+}
+
+void Stream::enable_remotehid(motion::RemoteHidTarget target) {
+    remotehid_target_ = target;
+    send_packet(motion::remotehid_set_report(target.device_id, target.side_flag, interval_us_, ++remotehid_gen_), stop_);
 }
 
 void Stream::send_packet(motion::Bytes bytes, HANDLE cancel) {
@@ -323,6 +348,11 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
         }
         const auto packet = stream.receive(buffer, 200);
         if (airpods::update_battery(packet, update.battery)) report(update);
+        if (const auto rh = motion::find_remotehid_devmotion6(packet); rh && !stream.remotehid_active()) {
+            stream.enable_remotehid(*rh);
+            service_attempt_at = Clock::now();
+            nudged_service = false;
+        }
 
         // Advance continuity and calibration across all samples in a batched AAP packet,
         // but emit only the freshest frame per packet over UDP so microsecond packet bursts
@@ -472,6 +502,7 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
                                      update.battery.charging_case.has_value();
             if (!nudged_service && now - service_attempt_at >= 1200ms) {
                 stream.nudge_service();
+                if (!stream.remotehid_active()) stream.request_remotehid_devices();
                 nudged_service = true;
             }
             const auto action = probe.poll_fallback(now, 4s);
