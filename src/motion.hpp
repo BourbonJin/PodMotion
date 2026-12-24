@@ -171,7 +171,7 @@ inline std::optional<ImuFrame> decode_imu_frame_block(std::uint64_t service, Byt
     const double y = y_i / 32768.0;
     const double z = z_i / 32768.0;
     const double squared = x*x + y*y + z*z;
-    if (squared > 1.0002) return std::nullopt;
+    if (squared > 1.002) return std::nullopt;
     const double w = std::sqrt(std::max(0.0, 1.0 - squared));
     const double magnitude = std::sqrt(squared + w*w);
     ImuFrame frame{};

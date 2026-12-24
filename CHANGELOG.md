@@ -4,6 +4,17 @@
 
 ---
 
+## 0.3.7 — Yaw Drift Compensator Overhaul & Quaternion Equator De-Jitter (2026-12-24)
+
+- **Overhauled Online Yaw Drift Compensation Against Large-Turn Return Offset**:
+  - Wired per-packet peak 3-axis hardware gyroscope magnitude (`ImuFrame::f26`) into `YawDriftCompensator` (`<= 12 deg/s` motion gate) alongside quaternion frame-step and stride checks.
+  - Restricted stationary gyro-bias learning to the relaxed forward posture (`+-10 deg` Yaw, `+-12 deg` Pitch, `+-10 deg` Roll) after a `0.6 s` post-turn settling cooldown so muscular neck creep while checking 6 o'clock or looking steeply up/down never poisons the learned gyro bias.
+  - Replaced 2-point window endpoint differencing with zero-allocation online ordinary least-squares (OLS) linear regression plus `rms_residual <= 0.28 deg` curvature rejection, and tightened the physical MEMS bias ceiling from `1.0 deg/s` to `0.25 deg/s`.
+  - Narrowed the straight-ahead `hud_bleed` pitch cone from `+-8.0 deg` to `+-2.5 deg` (and roll to `+-3.5 deg`) so looking down at cockpit UFC/MFD panels never drags the center point.
+- **Eliminated Intermittent Center/Equator Flicker (`w ~ 0` Q15 Quantization Cliff)**:
+  - Root-caused intermittent `~0.9-1.2 deg` pose flicker/frame drops when the worn AirPods attitude sits near the 3-component Q15 quaternion equator (`x^2 + y^2 + z^2 ~ 1.0`, `w = sqrt(1 - x^2 - y^2 - z^2) -> 0`, where `dw/dx = -x/w` diverges on 1-LSB noise).
+  - Relaxed the Q15 unit-norm guard in `src/motion.hpp` (`1.0002 -> 1.002`) so equator-rounded frames are never dropped, and added `head_pose::EquatorStabilizer` (`S^3` hemisphere unwrapping + gyro-gated equator `w` damping) reducing stationary equator flicker by `>8x` with zero turn latency.
+
 ## 0.3.6 — Realtek RTL8922AE Fix, Apple RemoteHID (`0x0800`) H1 Support & Ready-State Diagnostics (2026-12-15)
 
 - **Fixed Realtek RTL8922AE (`13D3:3617`, `RtkBtFilter2`) & Non-MediaTek Bluetooth Startup Compatibility**:

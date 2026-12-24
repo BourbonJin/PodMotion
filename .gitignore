@@ -5,6 +5,7 @@ compile_commands.json
 /build/
 /dist/
 /outputs/
+/wpods/
 
 # Prevent accidental staging of secrets, certificates, or local debug logs
 .env

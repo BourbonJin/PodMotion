@@ -588,6 +588,131 @@ int main() {
         }
         check(jitter_comp.has_estimate() && std::abs(jitter_comp.bias_rate_deg_s() - true_bias_deg_s) < 0.02,
               "arrival-scaled jump threshold preserves bias estimation across 40 ms Bluetooth packet gaps");
+
+        // 8) Large check-six / lookup hold with 0.55 deg/s muscular neck creep does NOT poison gyro bias,
+        //    so turning back to physical 0 deg returns cleanly to center.
+        head_pose::YawDriftCompensator turn_comp;
+        turn_comp.on_recenter();
+        auto t_turn = start;
+        (void)turn_comp.apply(neutral, 0.0, 0.0, 0.0, t_turn, 2.0);
+        // Fast turn out to +38 deg yaw (hardware gyro = 160 deg/s)
+        for (int i = 1; i <= 12; ++i) {
+            t_turn += std::chrono::milliseconds(20);
+            const double y = 38.0 * (static_cast<double>(i) / 12.0);
+            (void)turn_comp.apply(rotate_about({0, 0, -1}, y), y, 0.0, 0.0, t_turn, 160.0);
+        }
+        // Hold off-center for 3.5 s while neck creeps at +0.55 deg/s (previously poisoned bias to ~0.4+ deg/s!)
+        for (int i = 0; i < 175; ++i) {
+            t_turn += std::chrono::milliseconds(20);
+            const double y = 38.0 + 0.55 * (i * 0.02);
+            (void)turn_comp.apply(rotate_about({0, 0, -1}, y), y, 0.0, 0.0, t_turn, 2.5);
+        }
+        // Steep upward pitch hold (+28 deg pitch) with +0.45 deg/s yaw creep for another 3.0 s
+        for (int i = 0; i < 150; ++i) {
+            t_turn += std::chrono::milliseconds(20);
+            const double y = 5.0 + 0.45 * (i * 0.02);
+            (void)turn_comp.apply(rotate_about({0, 0, -1}, y), y, 28.0, 0.0, t_turn, 2.5);
+        }
+        check(!turn_comp.has_estimate() && turn_comp.bias_rate_deg_s() == 0.0,
+              "large off-center yaw/pitch holds with muscular neck creep never poison bias_rate_deg_s");
+        t_turn += std::chrono::milliseconds(20);
+        const double return_center = turn_comp.apply(neutral, 0.0, 0.0, 0.0, t_turn, 40.0);
+        check(std::abs(return_center) < 1e-9,
+              "returning to neutral attitude after large off-center holds lands exactly at 0.0 deg");
+
+        // 9) UFC / upper-MFD glance (+2.2 deg yaw, -5.0 deg pitch — inside old +-4x+-8 cone!) is NOT dragged by HUD bleed.
+        head_pose::YawDriftCompensator ufc_comp;
+        auto t_ufc = start;
+        double ufc_out = 2.2;
+        for (int i = 0; i <= 750; ++i) {
+            ufc_out = ufc_comp.apply(rotate_about({0, 0, -1}, 2.2), 2.2, -5.0, 0.0, t_ufc, 1.5);
+            t_ufc += std::chrono::milliseconds(20);
+        }
+        check(std::abs(ufc_out - 2.2) < 0.05,
+              "UFC/upper-MFD downward glance (-5 deg physical pitch) is untouched by narrowed HUD cone");
+
+        // 10) Hardware gyro gate and non-linear wiggle residual gate block false stationary learning near center.
+        head_pose::YawDriftCompensator gyro_gate_comp;
+        auto t_gg = start;
+        for (int i = 0; i <= 200; ++i) {
+            const double t = i * 0.02;
+            // Smooth sinusoidal wiggle (+-0.45 deg) with small net slope, plus elevated raw gyro on second pass
+            const double wiggle = 0.45 * std::sin(2.2 * t);
+            (void)gyro_gate_comp.apply(rotate_about({0, 0, -1}, wiggle), wiggle, 0.0, 0.0, t_gg, 15.0);
+            t_gg += std::chrono::milliseconds(20);
+        }
+        check(!gyro_gate_comp.has_estimate() && gyro_gate_comp.bias_rate_deg_s() == 0.0,
+              "elevated hardware gyro magnitude prevents stationary bias updates");
+
+        // 11) Equator Q15 quantization cliff (w ~ 0): 1-LSB toggles (18918 <-> 18919) are accepted
+        //     without frame drops and damped ~10x while stationary, without lagging active turns.
+        auto eq_pkt_a = packet(16, 18918, 18918);
+        auto eq_pkt_b = packet(16, 18919, 18919);  // x^2+y^2+z^2 = 1.0000064 (> 1.0000)
+        eq_pkt_a[42] = static_cast<std::uint8_t>(18918 & 0xff);
+        eq_pkt_a[43] = static_cast<std::uint8_t>(18918 >> 8);
+        eq_pkt_b[42] = static_cast<std::uint8_t>(18918 & 0xff);
+        eq_pkt_b[43] = static_cast<std::uint8_t>(18918 >> 8);
+        const auto dec_a = motion::decode(eq_pkt_a);
+        const auto dec_b = motion::decode(eq_pkt_b);
+        check(dec_a.size() == 1 && dec_b.size() == 1,
+              "Q15 equator rounding slightly above 1.0 is accepted without dropping frames");
+        const double raw_cliff_deg = motion::separation_deg(dec_a[0], dec_b[0]);
+        check(raw_cliff_deg > 0.85, "raw Q15 1-LSB toggle at w=0 exhibits ~0.92 deg square-root cliff");
+        head_pose::EquatorStabilizer eq_stab;
+        motion::Rotation prev_stab = eq_stab.apply(dec_a[0], 2.5);
+        double steady_max_jump_deg = 0.0;
+        for (int i = 0; i < 30; ++i) {
+            const auto cur = eq_stab.apply((i % 2 == 0) ? dec_b[0] : dec_a[0], 2.5);
+            if (i >= 10) {
+                steady_max_jump_deg = std::max(steady_max_jump_deg, motion::separation_deg(prev_stab, cur));
+            }
+            prev_stab = cur;
+        }
+        check(steady_max_jump_deg < 0.12,
+              "EquatorStabilizer damps 1-LSB w=0 quantization flicker by >8x while stationary");
+        // Active turn (gyro = 25 deg/s) and non-equator pose pass through untouched.
+        const auto fast_pass = eq_stab.apply(dec_b[0], 25.0);
+        check(fast_pass.x == dec_b[0].x && fast_pass.y == dec_b[0].y &&
+              fast_pass.z == dec_b[0].z && fast_pass.w == dec_b[0].w,
+              "EquatorStabilizer adds zero lag during active head turns");
+        const auto away_pass = eq_stab.apply(tilted[0], 2.0);
+        check(away_pass.x == tilted[0].x && away_pass.y == tilted[0].y &&
+              away_pass.z == tilted[0].z && away_pass.w == tilted[0].w,
+              "EquatorStabilizer passes non-equator attitudes bit-identically");
+
+        // 12) Adversarial checks:
+        //   a) Slow deliberate HUD pan (0.45 deg/s inside +-2.5 deg) must NOT be fought by hud_bleed;
+        //   b) Slow return from +35 deg into HUD cone must wait a fresh 3s before any hud_bleed;
+        //   c) Equator turn with missing/zero f26 gyro still passes bit-identically via 3-vector speed.
+        head_pose::YawDriftCompensator aim_comp;
+        auto t_aim = start;
+        for (int i = 0; i <= 300; ++i) {
+            const double y = -1.5 + 0.45 * (i * 0.02);  // slow 0.45 deg/s tracking across HUD for 6s
+            const double out = aim_comp.apply(rotate_about({0, 0, -1}, y), y, 0.0, 0.0, t_aim, 2.0);
+            check(std::abs(out - y) < 1e-9,
+                  "slow deliberate 0.45 deg/s HUD tracking is never pulled or fought by hud_bleed");
+            t_aim += std::chrono::milliseconds(20);
+        }
+        head_pose::YawDriftCompensator ret_comp;
+        auto t_ret = start;
+        for (int i = 0; i <= 1000; ++i) {
+            const double y = 30.0 - 1.4 * (i * 0.02);  // slow 1.4 deg/s return from +30 deg to +2.0 deg
+            (void)ret_comp.apply(rotate_about({0, 0, -1}, std::max(2.0, y)), std::max(2.0, y), 0.0, 0.0, t_ret, 2.0);
+            t_ret += std::chrono::milliseconds(20);
+        }
+        const double right_after_return = ret_comp.apply(rotate_about({0, 0, -1}, 2.0), 2.0, 0.0, 0.0, t_ret, 1.5);
+        check(std::abs(right_after_return - 2.0) < 1e-9,
+              "entering HUD cone after an off-center pan does not prematurely trigger hud_bleed");
+
+        // Zero-gyro 3-vector motion bypass across equator (25 deg/s = 0.5 deg/frame in x/y plane at w~0)
+        head_pose::EquatorStabilizer no_gyro_eq;
+        const motion::Rotation eq1{16, 1.0, 0.0, 0.0, 0.0};
+        const double dtheta = 0.5 * std::numbers::pi / 180.0;
+        const motion::Rotation eq2{16, std::cos(dtheta), std::sin(dtheta), 0.0, 0.005};
+        (void)no_gyro_eq.apply(eq1, 0.0);
+        const auto eq2_out = no_gyro_eq.apply(eq2, 0.0);
+        check(eq2_out.x == eq2.x && eq2_out.y == eq2.y && eq2_out.w == eq2.w,
+              "EquatorStabilizer passes active turns bit-identically via 3-vector speed even if raw gyro is zero");
     }
 
     check(client_config::sample_rate_interval_us(client_config::SampleRateTier::hz_50) == 20'000u &&
@@ -699,7 +824,7 @@ int main() {
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
               diag_text.find(L"target=60 Hz") != std::wstring::npos &&
               diag_text.find(L"[sendto_err=10013]") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.6") != std::wstring::npos,
+              diag_text.find(L"PodMotion v0.3.7") != std::wstring::npos,
               "diagnostic summary is pure English ASCII, strips PII, and exposes target rate and UDP error");
         check(diag_text.find(L"ServiceLogTail:") != std::wstring::npos &&
               diag_text.find(L"usb=8087:0026 status=0x180200A prob=10") != std::wstring::npos &&

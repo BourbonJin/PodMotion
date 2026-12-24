@@ -319,6 +319,7 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
     const auto session_origin = now;
     probe = motion::ServiceProbe(preferred_service, now);
     const auto until = seconds ? now + std::chrono::seconds(seconds) : Clock::time_point::max();
+    head_pose::EquatorStabilizer equator_stabilizer;
     head_pose::PoseContinuity continuity;
     head_pose::NeutralHold neutral_hold;
     std::optional<head_pose::Reference> center;
@@ -368,12 +369,22 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
         }
         std::optional<motion::ImuFrame> latest_frame;
         SampleFeedback latest_feedback{};
+        double batch_max_gyro_deg_s = 0.0;
+        bool batch_has_gyro = false;
         for (const auto& imu : motion::decode_imu_frames(packet)) {
-            const auto& candidate = imu.rotation;
-            if (!probe.accept_frame(static_cast<std::uint8_t>(candidate.service))) continue;
+            if (!probe.accept_frame(static_cast<std::uint8_t>(imu.rotation.service))) continue;
             update.service = probe.current();
-            if (!continuity.accept(candidate, batch_now)) continue;
+            if (!continuity.accept(imu.rotation, batch_now)) continue;
             ++sensor_frames;
+            const double gx = imu.f26[0] * inertial_6dof::Estimator::gyro_scale_deg_s;
+            const double gy = imu.f26[1] * inertial_6dof::Estimator::gyro_scale_deg_s;
+            const double gz = imu.f26[2] * inertial_6dof::Estimator::gyro_scale_deg_s;
+            const double frame_gyro_deg_s = std::sqrt(gx * gx + gy * gy + gz * gz);
+            auto stabilized_imu = imu;
+            stabilized_imu.rotation = equator_stabilizer.apply(imu.rotation, frame_gyro_deg_s);
+            const auto& candidate = stabilized_imu.rotation;
+            batch_max_gyro_deg_s = std::max(batch_max_gyro_deg_s, frame_gyro_deg_s);
+            batch_has_gyro = true;
             const SampleFeedback fb = sample ? sample(candidate, batch_now) : SampleFeedback{};
             if (fb.neutral_output) {
                 center.reset();
@@ -383,9 +394,9 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
             } else if (translation_mode != inertial_6dof::Mode::off && center) {
                 const double fallback_dt = std::max(0.005, stream.interval_us() * 1e-6);
                 const auto ot_rot = head_pose::opentrack(*center, candidate);
-                translation_6dof.update(translation_mode, *center, imu, ot_rot[4], fallback_dt);
+                translation_6dof.update(translation_mode, *center, stabilized_imu, ot_rot[4], fallback_dt);
             }
-            latest_frame = imu;
+            latest_frame = stabilized_imu;
             latest_feedback = fb;
         }
 
@@ -435,7 +446,10 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
                     update.pose[2] = pos_cm[2];
                 }
                 if (!neutral_output && !recentering && (!controls || controls->compensate_yaw_drift.load(std::memory_order_relaxed))) {
-                    update.pose[3] = yaw_drift.apply(q, update.pose[3], update.pose[4], update.pose[5], now);
+                    const std::optional<double> gyro_mag = batch_has_gyro
+                        ? std::optional<double>{batch_max_gyro_deg_s}
+                        : std::nullopt;
+                    update.pose[3] = yaw_drift.apply(q, update.pose[3], update.pose[4], update.pose[5], now, gyro_mag);
                     update.yaw_drift_rate = yaw_drift.bias_rate_deg_s();
                 } else if (neutral_output) {
                     yaw_drift.on_recenter();

@@ -4,6 +4,7 @@
 #include "../src/inertial_6dof.hpp"
 #include "../src/radio_hci.hpp"
 #include "../src/udp_telemetry.hpp"
+#include "../src/yaw_drift.hpp"
 
 #include <bit>
 #include <charconv>
@@ -218,6 +219,9 @@ int main(int argc, char** argv) {
     const auto fuzz_axes = head_pose::calibrate({0, 0, -1}, {0, -1, 0});
     const auto fuzz_ref = head_pose::recenter(fuzz_axes, {16, 0, 0, 0, 1});
     inertial_6dof::Estimator lean_est;
+    head_pose::EquatorStabilizer eq_stab;
+    head_pose::YawDriftCompensator yaw_comp;
+    auto fuzz_clock = head_pose::YawDriftCompensator::Clock::time_point{};
 
     for (std::size_t i = 0; i < iterations; ++i) {
         const auto data = (i % 8 == 0) ? std::vector<std::uint8_t>{} : mutate(corpus[rng.index(corpus.size())], rng);
@@ -233,6 +237,20 @@ int main(int argc, char** argv) {
             check(std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]) &&
                   pos[0] == 0.0 && pos[1] == 0.0 && pos[2] <= 0.0 && pos[2] >= -25.0,
                   "6-DOF Z-axis estimator stays finite and within physical bounds");
+            fuzz_clock += std::chrono::milliseconds(1 + (i % 60));
+            const double gx = imu.f26[0] * inertial_6dof::Estimator::gyro_scale_deg_s;
+            const double gy = imu.f26[1] * inertial_6dof::Estimator::gyro_scale_deg_s;
+            const double gz = imu.f26[2] * inertial_6dof::Estimator::gyro_scale_deg_s;
+            const double g_mag = std::sqrt(gx * gx + gy * gy + gz * gz);
+            const auto q_stab = eq_stab.apply(q, g_mag);
+            const double stab_norm = q_stab.x * q_stab.x + q_stab.y * q_stab.y + q_stab.z * q_stab.z + q_stab.w * q_stab.w;
+            check(std::isfinite(stab_norm) && std::abs(stab_norm - 1.0) < 1e-6 && q_stab.w >= 0.0,
+                  "equator-stabilized quaternion stays normalized in canonical w>=0 hemisphere");
+            const double yaw_out = yaw_comp.apply(q_stab, ot[3], ot[4], ot[5], fuzz_clock, g_mag);
+            check(std::isfinite(yaw_out) && yaw_out >= -180.0 && yaw_out <= 180.0 &&
+                  std::isfinite(yaw_comp.bias_rate_deg_s()) &&
+                  std::abs(yaw_comp.bias_rate_deg_s()) <= head_pose::YawDriftCompensator::max_bias_rate_deg_s,
+                  "yaw drift compensator stays finite and within physical MEMS bias bounds");
         }
 
         (void)motion::find_remotehid_devmotion6(bytes);

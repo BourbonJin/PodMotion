@@ -53,6 +53,83 @@ struct Reference {
     Axes axes;
 };
 
+// Suppresses the ~0.9-1.2 deg Q15 square-root quantization cliff (dw/dx = -x/w -> inf)
+// when the raw 3-component SensorDataWX quaternion sits near the S^3 equator (w ~ 0).
+// Unwraps consecutive frames onto a continuous S^3 hemisphere and smoothly damps 1-LSB
+// w-quantization toggles inside |w| < equator_band while stationary/slow-aiming, passing
+// active turns and all |w| >= equator_band attitudes through with zero latency.
+class EquatorStabilizer {
+public:
+    static constexpr double equator_core = 0.015;         // flat full damping across 1-LSB cliff [0..0.015]
+    static constexpr double equator_band = 0.06;          // smooth taper to zero by |w| = 0.06
+    static constexpr double max_still_gyro_deg_s = 20.0;  // full pass-through during brisk turns
+    static constexpr double max_step_deg = 1.35;          // reset history on real pose steps (> 1-LSB cliff)
+    static constexpr double max_blend = 0.90;
+
+    void reset() noexcept { prev_.reset(); }
+
+    motion::Rotation apply(const motion::Rotation& raw,
+                           std::optional<double> gyro_mag_deg_s = std::nullopt) noexcept {
+        if (!prev_) {
+            prev_ = raw;
+            return raw;
+        }
+
+        const double dot4 = prev_->x * raw.x + prev_->y * raw.y + prev_->z * raw.z + prev_->w * raw.w;
+        const double sign = dot4 >= 0.0 ? 1.0 : -1.0;
+        const motion::Rotation cont{raw.service, sign * raw.x, sign * raw.y, sign * raw.z, sign * raw.w};
+
+        if (motion::separation_deg(*prev_, cont) > max_step_deg || std::abs(cont.w) >= equator_band) {
+            prev_ = cont;
+            return raw;
+        }
+
+        // Measure singularity-free 3-vector motion so active turns pass through with zero lag
+        // even on synthetic/RemoteHID streams where raw hardware gyro f26 may be zero.
+        const double dx = cont.x - prev_->x;
+        const double dy = cont.y - prev_->y;
+        const double dz = cont.z - prev_->z;
+        const double v_speed_deg_s = 114.59155902616465 * std::sqrt(dx * dx + dy * dy + dz * dz) * 50.0;
+        if (gyro_mag_deg_s.has_value() && !std::isfinite(*gyro_mag_deg_s)) {
+            prev_ = cont;
+            return raw;
+        }
+        const double effective_speed = std::max(gyro_mag_deg_s.value_or(0.0), v_speed_deg_s);
+        if (effective_speed >= max_still_gyro_deg_s) {
+            prev_ = cont;
+            return raw;
+        }
+        const double excess = std::max(0.0, effective_speed - 5.0) / (max_still_gyro_deg_s - 5.0);
+        const double gyro_factor = 1.0 - std::clamp(excess, 0.0, 1.0);
+
+        const double u = std::clamp((std::abs(cont.w) - equator_core) / (equator_band - equator_core), 0.0, 1.0);
+        const double proximity = (1.0 - u) * (1.0 - u);
+        const double alpha = max_blend * proximity * gyro_factor;
+
+        const double w_smooth = (1.0 - alpha) * cont.w + alpha * prev_->w;
+        const double norm = std::sqrt(cont.x * cont.x + cont.y * cont.y + cont.z * cont.z + w_smooth * w_smooth);
+        if (!std::isfinite(norm) || norm < 0.5) {
+            prev_ = cont;
+            return raw;
+        }
+
+        const motion::Rotation stabilized{
+            raw.service,
+            cont.x / norm,
+            cont.y / norm,
+            cont.z / norm,
+            w_smooth / norm,
+        };
+        prev_ = stabilized;
+        return stabilized.w >= 0.0
+            ? stabilized
+            : motion::Rotation{raw.service, -stabilized.x, -stabilized.y, -stabilized.z, -stabilized.w};
+    }
+
+private:
+    std::optional<motion::Rotation> prev_;
+};
+
 // A short burst of inconsistent attitude should neither reach the game nor move the reference.
 class PoseContinuity {
 public:
