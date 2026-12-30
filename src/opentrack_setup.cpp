@@ -1,3 +1,6 @@
+// Copyright (c) 2026 BourbonJin and PodMotion contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "opentrack_setup.hpp"
 
 #define WIN32_LEAN_AND_MEAN
@@ -32,6 +35,8 @@ constexpr const char* default_profile_ini =
     "\r\n"
     "[opentrack-ui]\r\n"
     "keycode-center=\r\n"
+    "guid-center=\r\n"
+    "button-center=-1\r\n"
     "center-at-startup=false\r\n"
     "neck-enable=false\r\n"
     "relative-translation-mode=0\r\n"
@@ -40,13 +45,23 @@ constexpr const char* default_profile_ini =
     "last-migration-at=20220126_00~\r\n"
     "\r\n"
     "[accela-sliders]\r\n"
-    "rotation-sensitivity=@Variant(\\0\\0\\0\\x7f\\0\\0\\0\\x18::options::slider_value\\0?\\xd0\\0\\0\\0\\0\\0\\0?\\xa9\\x99\\x99\\x99\\x99\\x99\\x9a@\\x4\\0\\0\\0\\0\\0\\0)\r\n"
-    "rotation-deadzone=@Variant(\\0\\0\\0\\x7f\\0\\0\\0\\x18::options::slider_value\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0?\\xc9\\x99\\x99\\x99\\x99\\x99\\x9a)\r\n"
+    "rotation-sensitivity=@Variant(\\0\\0\\0\\x7f\\0\\0\\0\\x18::options::slider_value\\0?\\xeb\\x33\\x33\\x33\\x33\\x33\\x34?\\xa9\\x99\\x99\\x99\\x99\\x99\\x9a@\\x4\\0\\0\\0\\0\\0\\0)\r\n"
+    "rotation-deadzone=@Variant(\\0\\0\\0\\x7f\\0\\0\\0\\x18::options::slider_value\\0?\\xc3\\x33\\x33\\x33\\x33\\x33\\x33\\0\\0\\0\\0\\0\\0\\0\\0?\\xc9\\x99\\x99\\x99\\x99\\x99\\x9a)\r\n"
     "\r\n"
     "[opentrack-mappings]\r\n"
     "yaw-max-value=30\r\n"
     "pitch-max-value=25\r\n"
-    "roll-max-value=45\r\n";
+    "pitch-max-output-value=-90\r\n"
+    "roll-max-value=45\r\n"
+    "\r\n"
+    "[spline-yaw]\r\n"
+    "points=@Variant(\\0\\0\\0\\x7f\\0\\0\\0\\xfQList<QPointF>\\0\\0\\0\\0\\x4@\\x10\\0\\0\\0\\0\\0\\0@(\\0\\0\\0\\0\\0\\0@$\\0\\0\\0\\0\\0\\0@E\\0\\0\\0\\0\\0\\0@4\\0\\0\\0\\0\\0\\0@]\\0\\0\\0\\0\\0\\0@>\\0\\0\\0\\0\\0\\0@f\\x80\\0\\0\\0\\0\\0)\r\n"
+    "\r\n"
+    "[spline-pitch]\r\n"
+    "points=@Variant(\\0\\0\\0\\x7f\\0\\0\\0\\xfQList<QPointF>\\0\\0\\0\\0\\x4@\\x10\\0\\0\\0\\0\\0\\0@(\\0\\0\\0\\0\\0\\0@$\\0\\0\\0\\0\\0\\0@H\\0\\0\\0\\0\\0\\0@2\\0\\0\\0\\0\\0\\0@]\\x80\\0\\0\\0\\0\\0@9\\0\\0\\0\\0\\0\\0@f\\x80\\0\\0\\0\\0\\0)\r\n"
+    "\r\n"
+    "[alt-spline-pitch]\r\n"
+    "points=@Variant(\\0\\0\\0\\x7f\\0\\0\\0\\xfQList<QPointF>\\0\\0\\0\\0\\x3@\\x10\\0\\0\\0\\0\\0\\0@$\\0\\0\\0\\0\\0\\0@(\\0\\0\\0\\0\\0\\0@C\\0\\0\\0\\0\\0\\0@9\\0\\0\\0\\0\\0\\0@V\\x80\\0\\0\\0\\0\\0)\r\n";
 
 std::filesystem::path known_folder(REFKNOWNFOLDERID id) {
     PWSTR raw = nullptr;

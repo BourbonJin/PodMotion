@@ -1,3 +1,6 @@
+// Copyright (c) 2026 BourbonJin and PodMotion contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "../src/aap_requests.hpp"
 #include "../src/battery.hpp"
 #include "../src/head_pose.hpp"
@@ -246,7 +249,8 @@ int main(int argc, char** argv) {
             const double stab_norm = q_stab.x * q_stab.x + q_stab.y * q_stab.y + q_stab.z * q_stab.z + q_stab.w * q_stab.w;
             check(std::isfinite(stab_norm) && std::abs(stab_norm - 1.0) < 1e-6 && q_stab.w >= 0.0,
                   "equator-stabilized quaternion stays normalized in canonical w>=0 hemisphere");
-            const double yaw_out = yaw_comp.apply(q_stab, ot[3], ot[4], ot[5], fuzz_clock, g_mag);
+            const double yaw_out = yaw_comp.apply(q_stab, ot[3], ot[4], ot[5], fuzz_clock, g_mag,
+                                                  imu.ts1 != 0 ? std::optional<std::uint32_t>{imu.ts1} : std::nullopt);
             check(std::isfinite(yaw_out) && yaw_out >= -180.0 && yaw_out <= 180.0 &&
                   std::isfinite(yaw_comp.bias_rate_deg_s()) &&
                   std::abs(yaw_comp.bias_rate_deg_s()) <= head_pose::YawDriftCompensator::max_bias_rate_deg_s,

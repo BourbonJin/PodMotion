@@ -1,3 +1,6 @@
+# Copyright (c) 2026 BourbonJin and PodMotion contributors.
+# SPDX-License-Identifier: GPL-3.0-only
+
 param(
     [string]$ToolchainDirectory = (Join-Path $PSScriptRoot 'build\driver-tools\llvm-mingw'),
     [string]$BinaryDirectory = (Join-Path $PSScriptRoot 'build\release-win64'),

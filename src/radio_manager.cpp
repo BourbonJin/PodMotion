@@ -1,3 +1,6 @@
+// Copyright (c) 2026 BourbonJin and PodMotion contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -1143,7 +1146,7 @@ public:
             if (!raw_log) throw std::runtime_error("Cannot open the radio service log");
             TimestampedLogBuf ts_buf(raw_log.rdbuf());
             std::ostream log(&ts_buf);
-            log << "PodMotionRadioService v0.3.7 starting (online_activation="
+            log << "PodMotionRadioService v0.3.8 starting (online_activation="
                 << (try_online_activation ? 1 : 0) << ")\n" << std::flush;
             report(SERVICE_RUNNING);
             try { RadioManager{}.run(events_, log, try_online_activation); }

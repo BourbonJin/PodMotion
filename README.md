@@ -10,7 +10,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/BourbonJin/PodMotion?label=release)](https://github.com/BourbonJin/PodMotion/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0B0B0D)](https://github.com/BourbonJin/PodMotion/releases/latest)
 [![Kernel Security](https://img.shields.io/badge/Secure%20Boot-ON%20%7C%20Signed%20Drivers%20Only-10B981)](#security--driver-model)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 **English** | [简体中文](docs/zh-CN/README.md) · [FAQ](docs/FAQ.md) · [Hardware Compatibility](docs/ADAPTERS.md) · [Architecture](docs/ARCHITECTURE.md) · [Releases](https://github.com/BourbonJin/PodMotion/releases)
 
@@ -130,8 +130,10 @@ Each frame emits 48 bytes of little-endian IEEE-754 `double[6]`:
 
 ---
 
-## License & Trademark Notice
+## License, Dual-Licensing & Trademark Notice
 
-Released under the [MIT License](LICENSE).
+- **Open-Source License (`GPL-3.0-only`)**: Starting from `v0.3.8`, PodMotion is licensed under the **[GNU General Public License v3.0 only (`GPL-3.0-only`)](LICENSE)** (historical tags `<= v0.3.7` remain under their original published terms). Any derivative work or distribution that copies, ports, links, or bundles PodMotion's source code, binaries, background radio service, Bluetooth USB/IP multiplexer, adapter quirk handlers, AAP / `RemoteHID` decoders, or pose and drift-compensation algorithms must be distributed in full compliance with `GPL-3.0-only`, including complete corresponding source code.
+- **Independent UDP Telemetry Consumers**: Separate, independently distributed applications installed by end users that merely consume standard localhost UDP telemetry (`127.0.0.1:4242` binary or `127.0.0.1:4243` JSON — such as OpenTrack, flight/racing simulators, DAWs, or user scripts) communicate over a standard network socket as independent programs and are not subject to `GPL-3.0` copyleft obligations.
+- **Commercial Dual-Licensing**: Organizations or developers wishing to embed, port, or bundle PodMotion technology or runtime components within closed-source / proprietary software, commercial audio or simulation products, or hardware driver bundles without `GPL-3.0` copyleft obligations must obtain a separate commercial license from the copyright holder ([BourbonJin](https://github.com/BourbonJin)).
 
-*Apple, AirPods, AirPods Pro, and AirPods Max are trademarks of Apple Inc., registered in the U.S. and other countries. PodMotion is an independent open-source sensor utility and is not affiliated with, endorsed by, or sponsored by Apple Inc.*
+*Apple, AirPods, AirPods Pro, AirPods Max, and Beats are trademarks of Apple Inc., registered in the U.S. and other countries. PodMotion is an independent open-source sensor utility and is not affiliated with, endorsed by, or sponsored by Apple Inc.*

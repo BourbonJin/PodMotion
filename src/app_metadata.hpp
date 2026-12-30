@@ -1,3 +1,6 @@
+// Copyright (c) 2026 BourbonJin and PodMotion contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+
 #pragma once
 
 #include <algorithm>
@@ -13,7 +16,7 @@
 
 namespace app_meta {
 inline constexpr wchar_t product_name[] = L"PodMotion";
-inline constexpr wchar_t version_string[] = L"0.3.7";
+inline constexpr wchar_t version_string[] = L"0.3.8";
 inline constexpr wchar_t window_title[] = L"PodMotion";
 
 inline constexpr wchar_t opentrack_download_url[] =

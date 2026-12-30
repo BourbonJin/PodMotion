@@ -1,3 +1,6 @@
+// Copyright (c) 2026 BourbonJin and PodMotion contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
@@ -449,7 +452,10 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
                     const std::optional<double> gyro_mag = batch_has_gyro
                         ? std::optional<double>{batch_max_gyro_deg_s}
                         : std::nullopt;
-                    update.pose[3] = yaw_drift.apply(q, update.pose[3], update.pose[4], update.pose[5], now, gyro_mag);
+                    const std::optional<std::uint32_t> hw_ts1 = latest_frame->ts1 != 0
+                        ? std::optional<std::uint32_t>{latest_frame->ts1}
+                        : std::nullopt;
+                    update.pose[3] = yaw_drift.apply(q, update.pose[3], update.pose[4], update.pose[5], now, gyro_mag, hw_ts1);
                     update.yaw_drift_rate = yaw_drift.bias_rate_deg_s();
                 } else if (neutral_output) {
                     yaw_drift.on_recenter();

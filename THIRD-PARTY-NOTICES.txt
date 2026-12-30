@@ -1,5 +1,11 @@
 Third-party notices for PodMotion Windows x64
 
+PodMotion itself is Copyright (c) 2026 BourbonJin and PodMotion contributors,
+licensed under the GNU General Public License v3.0 only (GPL-3.0-only; see
+LICENSE), with commercial dual-licensing available from the copyright holder
+(https://github.com/BourbonJin). The notices below apply to bundled third-party
+dependencies and compiler toolchain runtimes.
+
 usbip-win2 v.0.9.8.1
 --------------------
 The distribution carries the upstream USBip-0.9.8.1-x64.exe byte for byte.

@@ -12,7 +12,8 @@
 [Setup]
 AppId={{B48E2A5C-7D1F-49E3-9B6A-3D2C8E40F7A1}
 AppName=PodMotion
-AppVersion=0.3.7
+AppVersion=0.3.8
+AppCopyright=Copyright (C) 2026 BourbonJin and PodMotion contributors. GPL-3.0-only.
 DefaultDirName={autopf}\PodMotion
 DisableDirPage=yes
 UsePreviousAppDir=no

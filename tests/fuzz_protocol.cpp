@@ -1,3 +1,6 @@
+// Copyright (c) 2026 BourbonJin and PodMotion contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "../src/aap_requests.hpp"
 #include "../src/battery.hpp"
 #include "../src/motion.hpp"

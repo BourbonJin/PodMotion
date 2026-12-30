@@ -1,3 +1,6 @@
+// Copyright (c) 2026 BourbonJin and PodMotion contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "../src/app_metadata.hpp"
 #include "../src/aap_requests.hpp"
 #include "../src/backend_status.hpp"
@@ -713,6 +716,54 @@ int main() {
         const auto eq2_out = no_gyro_eq.apply(eq2, 0.0);
         check(eq2_out.x == eq2.x && eq2_out.y == eq2.y && eq2_out.w == eq2.w,
               "EquatorStabilizer passes active turns bit-identically via 3-vector speed even if raw gyro is zero");
+
+        // 13) Real-human breathing regression (fixes v0.3.7 e6b5b94 starvation bug):
+        //     With +-0.30 deg yaw and +-0.25 deg pitch breathing micro-sway at 0.40 Hz (whose 0.8s half-breath
+        //     slope reaches ~0.55 deg/s > 0.25 deg/s!), the pilot must STILL:
+        //       a) learn a +0.10 deg/s constant thermal gyro bias over full 2.5s breathing cycles, AND
+        //       b) reliably trigger 3s hud_bleed to self-heal a +1.8 deg post-turn 6-axis residual!
+        head_pose::YawDriftCompensator human_comp;
+        auto t_hum = start;
+        std::uint32_t hw_ts = 1'000'000u;
+        constexpr double thermal_bias = 0.10;
+        for (int i = 0; i <= 750; ++i) {  // 15 seconds sitting facing forward while breathing
+            const double t = i * 0.02;
+            const double breath_y = 0.30 * std::sin(2.0 * std::numbers::pi * 0.40 * t);
+            const double breath_p = 0.25 * std::cos(2.0 * std::numbers::pi * 0.40 * t);
+            const double raw_y = thermal_bias * t + breath_y;
+            // Add realistic Bluetooth arrival jitter (+-12 ms wall-clock) while hw_ts1 ticks steadily at 20 ms
+            const auto jittered_now = t_hum + std::chrono::milliseconds(i * 20 + ((i % 3 == 0) ? 12 : -6));
+            (void)human_comp.apply(rotate_about({0, 0, -1}, raw_y), raw_y, breath_p, 0.0, jittered_now, 3.2, hw_ts);
+            hw_ts += 78'265u;
+        }
+        check(human_comp.has_estimate() && std::abs(human_comp.bias_rate_deg_s() - thermal_bias) < 0.02,
+              "full-cycle OLS + hardware ts1 learns thermal gyro bias accurately despite human breathing and BT jitter");
+
+        // Now simulate a vigorous +38 deg check-six turn that leaves a +1.8 deg 6-axis IMU dynamic residual
+        double post_turn_out = 1.8;
+        for (int i = 1; i <= 25; ++i) {
+            const double t = 15.0 + i * 0.02;
+            const double turn_y = (i <= 12) ? (38.0 * i / 12.0) : (1.8 + 36.2 * (25 - i) / 13.0);
+            const double raw_y = thermal_bias * t + turn_y;
+            post_turn_out = human_comp.apply(rotate_about({0, 0, -1}, raw_y), raw_y, 0.0, 0.0,
+                                             t_hum + std::chrono::milliseconds(15000 + i * 20), 180.0, hw_ts);
+            hw_ts += 78'265u;
+        }
+        check(post_turn_out > 1.5, "immediately after returning from check-six, +1.8 deg physical IMU residual is present");
+
+        // Pilot looks at HUD for 16 seconds while breathing normally (+-0.30 deg yaw, +-0.25 deg pitch):
+        // bounded-box stillness must keep bleed_seconds alive and self-heal the +1.8 deg residual back near 0!
+        for (int i = 1; i <= 800; ++i) {
+            const double t = 15.5 + i * 0.02;
+            const double breath_y = 0.30 * std::sin(2.0 * std::numbers::pi * 0.40 * t);
+            const double breath_p = 0.25 * std::cos(2.0 * std::numbers::pi * 0.40 * t);
+            const double raw_y = 1.8 + thermal_bias * t + breath_y;
+            post_turn_out = human_comp.apply(rotate_about({0, 0, -1}, raw_y), raw_y, breath_p, 0.0,
+                                             t_hum + std::chrono::milliseconds(15500 + i * 20), 3.0, hw_ts);
+            hw_ts += 78'265u;
+        }
+        check(std::abs(post_turn_out) <= 0.38,
+              "post-turn +1.8 deg 6-axis residual self-heals to zero despite continuous +-0.30 deg human breathing");
     }
 
     check(client_config::sample_rate_interval_us(client_config::SampleRateTier::hz_50) == 20'000u &&
@@ -824,7 +875,7 @@ int main() {
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
               diag_text.find(L"target=60 Hz") != std::wstring::npos &&
               diag_text.find(L"[sendto_err=10013]") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.7") != std::wstring::npos,
+              diag_text.find(L"PodMotion v0.3.8") != std::wstring::npos,
               "diagnostic summary is pure English ASCII, strips PII, and exposes target rate and UDP error");
         check(diag_text.find(L"ServiceLogTail:") != std::wstring::npos &&
               diag_text.find(L"usb=8087:0026 status=0x180200A prob=10") != std::wstring::npos &&

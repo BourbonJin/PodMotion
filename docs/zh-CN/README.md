@@ -8,7 +8,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/BourbonJin/PodMotion?label=release)](https://github.com/BourbonJin/PodMotion/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0B0B0D)](https://github.com/BourbonJin/PodMotion/releases/latest)
 [![Kernel Security](https://img.shields.io/badge/Secure%20Boot-ON%20%7C%20Signed%20Drivers%20Only-10B981)](#安全模型与恢复保障)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](../../LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](../../LICENSE)
 
 [English](../../README.md) | **简体中文** · [常见问题 FAQ](FAQ.md) · [硬件兼容说明](../ADAPTERS.md) · [系统架构](../ARCHITECTURE.md) · [下载发行版](https://github.com/BourbonJin/PodMotion/releases)
 
@@ -102,8 +102,11 @@ while True:
 
 ---
 
-## 开源许可与文档导航
+## 开源许可、商业双许可与文档导航
 
-- 本项目基于 [MIT License](../../LICENSE) 开源免费发布 · [常见问题 FAQ](FAQ.md) · [English FAQ](../FAQ.md) · [系统架构](../ARCHITECTURE.md) · [开发与编译指南](../DEVELOPMENT.md) · [真机验收清单](../HARDWARE-ACCEPTANCE.md) · [蓝牙适配器说明](../ADAPTERS.md) · [改动记录](../../CHANGELOG.md) · [安全说明](../../SECURITY.md) · [贡献指南](../../CONTRIBUTING.md) · [第三方许可证声明](../../THIRD-PARTY-NOTICES.txt)
+- **开源许可证（`GPL-3.0-only`）**：自 `v0.3.8` 起，PodMotion 基于 **[GNU General Public License v3.0 only (`GPL-3.0-only`)](../../LICENSE)** 开源免费发布（`<= v0.3.7` 历史标签维持其原发布条款）。任何复制、移植、链接或随安装包捆绑分发 PodMotion 源码、可执行文件、后台蓝牙服务、蓝牙 USB/IP 分流架构、网卡兼容策略、AAP / `RemoteHID` 解码器及姿态防漂移算法的衍生作品或发行包，在分发时均须严格遵循 `GPL-3.0-only` 协议开放完整对应源码。
+- **外部独立 UDP 消费端豁免说明**：由终端用户独立安装并通过标准本机 UDP 套接字（`127.0.0.1:4242` 二进制或 `127.0.0.1:4243` JSON）接收遥测数据的外部独立软件（如 OpenTrack、模拟游戏、DAW 音频宿主及用户自有脚本）属于独立程序间的标准网络通信，不受 `GPL-3.0` 传染限制。
+- **商业双许可声明（Commercial Dual-Licensing）**：如需在闭源商业软件、付费工具安装器、硬件配套驱动或商业空间音频/模拟产品中内嵌、移植或捆绑分发 PodMotion 技术方案与运行时组件（免除 `GPL-3.0` 开源传染义务），须向著作权人（[BourbonJin](https://github.com/BourbonJin)）获取独立商业授权。
+- **文档导航**：[常见问题 FAQ](FAQ.md) · [English FAQ](../FAQ.md) · [系统架构](../ARCHITECTURE.md) · [开发与编译指南](../DEVELOPMENT.md) · [真机验收清单](../HARDWARE-ACCEPTANCE.md) · [蓝牙适配器说明](../ADAPTERS.md) · [改动记录](../../CHANGELOG.md) · [安全说明](../../SECURITY.md) · [贡献指南](../../CONTRIBUTING.md) · [第三方许可证声明](../../THIRD-PARTY-NOTICES.txt)
 
-> 商标声明：Apple、AirPods、AirPods Pro 与 AirPods Max 是 Apple Inc. 的注册商标。本项目为独立开源传感器工具，与 Apple Inc. 无任何关联、赞助或背书关系。
+> 商标声明：Apple、AirPods、AirPods Pro、AirPods Max 与 Beats 是 Apple Inc. 的注册商标。本项目为独立开源传感器工具，与 Apple Inc. 无任何关联、赞助或背书关系。

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 BourbonJin and PodMotion contributors.
+# SPDX-License-Identifier: GPL-3.0-only
+
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -eq 'Desktop') {
     Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')

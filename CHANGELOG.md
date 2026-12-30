@@ -4,6 +4,19 @@
 
 ---
 
+## 0.3.8 — Breathing-Tolerant Self-Healing, Hann-WLS Drift Estimator, Default S-Curve Profile & GPLv3 Licensing (2026-12-30)
+
+- **Fixed Post-Turn Straight-Ahead Self-Healing Under Natural Human Breathing**:
+  - Decoupled `hud_bleed` stillness tracking from drift-learning windows in `src/yaw_drift.hpp`, replacing shared mid-window slope aborts (which natural `~0.4 Hz`, `+-0.3 deg` human breathing micro-sway reset every `~1.4 s` in `v0.3.7`) with an independent `1.20 deg` 3D anchor bounding sphere inside the narrow straight-ahead HUD sightline cone (`+-3.0 deg` Yaw, `+-2.5 deg` Pitch, `+-3.5 deg` Roll).
+  - Reliably self-heals `1-2 deg` 6-axis post-turn dynamic IMU residuals at `0.15 deg/s` after `3.0 s` of normal forward gaze while re-anchoring immediately whenever deliberate slow aiming sweeps outside the `1.20 deg` envelope.
+- **Upgraded Gyroscope Bias Estimator to `4.0 s` Hann-Windowed WLS & Hardware `ts1` Crystal Timebase**:
+  - Replaced `2.2-2.5 s` rectangular OLS + mid-window truncation with full-window `4.0 s` Hann-tapered weighted least squares (`-32 dB` breathing sidelobe rejection, unbiased on linear thermal drift) and symmetric end-of-window rate gating (`0.38 deg/s` pre-EMA, `0.25 deg/s` physical MEMS ceiling).
+  - Wired AirPods `3.913 MHz` hardware crystal timestamps (`ImuFrame::ts1`) into `YawDriftCompensator` to eliminate Bluetooth/USB-IP packet-arrival jitter, and maintained learned constant bias subtraction across brief (`< 1 s`) Bluetooth pauses.
+- **Built-In Progressive S-Curve & Conflict-Free Default OpenTrack Profile**:
+  - Upgraded the default `PodMotion Head Tracking.ini` template (`src/opentrack_setup.cpp`, `config/PodMotion Head Tracking.ini`) with flight-tested progressive S-curves (`3.0x` center precision zone, `2.5x` asymmetric look-down cockpit instrument slope, full `180 deg` / `-90 deg` edge authority), tuned `Accela` parameters (`0.85 deg` sensitivity, `0.15 deg` micro-deadzone), and explicit joystick center unbinding (`guid-center=`, `button-center=-1`) to prevent double-recenter conflicts (existing user profiles preserve custom curves on port updates).
+- **License Transition to `GPL-3.0-only` With Commercial Dual-Licensing**:
+  - Starting with `v0.3.8`, PodMotion is distributed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)** alongside maintainer commercial dual-licensing and an inbound Contributor License Grant (`CONTRIBUTING.md`). Historical tags `<= v0.3.7` remain under their original published terms, and independent external applications installed separately by end users that consume localhost UDP telemetry (`127.0.0.1:4242` / `4243`) remain unaffected.
+
 ## 0.3.7 — Yaw Drift Compensator Overhaul & Quaternion Equator De-Jitter (2026-12-24)
 
 - **Overhauled Online Yaw Drift Compensation Against Large-Turn Return Offset**:
