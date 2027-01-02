@@ -41,14 +41,8 @@ private:
 }  // namespace
 
 void CancelToken::cancel() noexcept {
+    // Only the worker may close handles used by synchronous WinHTTP calls.
     cancelled_.store(true, std::memory_order_release);
-    HINTERNET handle = nullptr;
-    {
-        const std::lock_guard lock(mutex_);
-        handle = static_cast<HINTERNET>(active_session_);
-        active_session_ = nullptr;
-    }
-    if (handle) WinHttpCloseHandle(handle);
 }
 
 void CancelToken::attach_session(void* handle) noexcept {
@@ -100,7 +94,7 @@ Result query_latest_release(std::string_view current_version, CancelToken& cance
 
     if (cancel.cancelled()) return out;
 
-    WinHttpSetTimeouts(raw_session, 3500, 3500, 3500, 4000);
+    if (!WinHttpSetTimeouts(raw_session, 3500, 3500, 3500, 4000)) return out;
     DWORD secure_protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     if (!WinHttpSetOption(raw_session, WINHTTP_OPTION_SECURE_PROTOCOLS, &secure_protocols, sizeof(secure_protocols))) {
         secure_protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
@@ -121,7 +115,7 @@ Result query_latest_release(std::string_view current_version, CancelToken& cance
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
         return out;
     }
-    if (!WinHttpReceiveResponse(request.get(), nullptr) || cancel.cancelled()) return out;
+    if (cancel.cancelled() || !WinHttpReceiveResponse(request.get(), nullptr) || cancel.cancelled()) return out;
 
     DWORD status_code = 0;
     DWORD status_size = sizeof(status_code);

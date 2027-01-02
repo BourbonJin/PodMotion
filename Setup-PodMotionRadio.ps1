@@ -26,6 +26,7 @@ $journal = Join-Path $installRoot 'installation.json'
 $log = Join-Path $installRoot 'radio-service.log'
 $runtimeStatus = Join-Path $installRoot 'runtime-status.ini'
 $rollback = Join-Path $installRoot 'rollback.flag'
+$installing = Join-Path $installRoot 'installing.flag'
 $rebootPending = Join-Path $installRoot 'reboot-required.flag'
 $oemRebootPending = Join-Path $installRoot 'oem-reboot-required.flag'
 $usbipRoot = Join-Path $env:ProgramFiles 'USBip'
@@ -235,6 +236,9 @@ function Confirm-BootPolicy {
 }
 
 function Confirm-PinnedFile([string]$Path, [string]$Hash) {
+    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Required file is missing: $Path"
+    }
     if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Hash) {
         throw "SHA-256 mismatch: $Path"
     }
@@ -255,12 +259,13 @@ function Remove-ObsoleteOemBackups([string]$KeepInf = '') {
         ($rebootPending -and (Test-Path -LiteralPath $rebootPending))) { return }
     $root = Get-Item -LiteralPath $installRoot -Force -ErrorAction SilentlyContinue
     if (!$root -or !$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
-    $rootPrefix = $root.FullName.TrimEnd('\') + '\'
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $rootPrefix = $root.FullName.TrimEnd($separator) + $separator
     $keepPath = if ($KeepInf) { [IO.Path]::GetFullPath($KeepInf) } else { '' }
     foreach ($backup in (Get-ChildItem -LiteralPath $root.FullName -Directory -Filter 'oem-backup-*' -Force)) {
         if ($backup.Name -notmatch '^oem-backup-[a-f0-9]{32}$' -or
             !$backup.FullName.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase) -or
-            $keepPath.StartsWith(($backup.FullName + '\'), [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $keepPath.StartsWith(($backup.FullName + $separator), [StringComparison]::OrdinalIgnoreCase)) { continue }
         try {
             # Walk one level at a time so reparse points are rejected before descent.
             $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
@@ -564,6 +569,9 @@ function Save-OriginalDriver($State) {
     $section = ([string](Get-DeviceProperty $instance 'DriverInfSection')).Trim()
     if (!$section) { throw 'Windows did not report the OEM driver INF section.' }
     $source = Join-Path "$env:SystemRoot\INF" $original
+    if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw "Windows reports active Bluetooth driver '$original', but '$source' is missing on disk. PodMotion requires a restorable driver backup before takeover. Re-select or reinstall your Bluetooth adapter driver in Device Manager, then run setup again."
+    }
     $hash = (Get-FileHash -LiteralPath $source).Hash
     $backupInf = ''
     if ($original -ne 'bth.inf') {
@@ -606,7 +614,18 @@ function Test-DeviceNeedsRestart([string]$Instance) {
     return $false
 }
 
+function Test-OemRestartPending {
+    if (!$oemRebootPending -or !(Test-Path -LiteralPath $oemRebootPending)) { return $false }
+    # PnP can report OK in the same boot that returned 3010. A stale marker
+    # only permits revalidation, never cleanup without checking the device.
+    try {
+        $boot = (Get-CimInstance Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop).LastBootUpTime
+        return !$boot -or (Get-Item -LiteralPath $oemRebootPending).LastWriteTimeUtc -ge $boot.ToUniversalTime()
+    } catch { return $true }
+}
+
 function Wait-OriginalAdapter([string]$Instance, [bool]$RebootRequested = $false) {
+    if (Test-OemRestartPending) { return 'PendingReboot' }
     $deadline = (Get-Date).AddSeconds(25)
     $needRestart = $RebootRequested
     do {
@@ -664,6 +683,7 @@ function Restore-Adapter($State) {
         & $driverTool bind $State.Instance $inf $State.DriverSection | Out-Host
         if ($LASTEXITCODE -notin 0,3010) { throw 'Inbox Bluetooth driver recovery failed.' }
         $rebootRequested = ($LASTEXITCODE -eq 3010)
+        if ($rebootRequested) { return (Wait-OriginalAdapter $State.Instance $true) }
         $after = Get-DeviceProperty $State.Instance 'DriverInfPath'
         if ($after -ne 'bth.inf' -and !(Test-NativeBluetoothDriver $State.Instance)) {
             throw 'The inbox Bluetooth driver was not selected after recovery.'
@@ -683,14 +703,16 @@ function Restore-Adapter($State) {
             Confirm-PinnedFile $State.Backup $State.InfSHA256
             & "$env:SystemRoot\System32\pnputil.exe" /add-driver $State.Backup | Out-Host
             if ($LASTEXITCODE -notin 0,3010) { throw 'PnPUtil could not stage the saved OEM package.' }
+            if ($LASTEXITCODE -eq 3010) { return (Wait-OriginalAdapter $State.Instance $true) }
             $inf = Get-ChildItem -LiteralPath $infDirectory -Filter 'oem*.inf' |
                 Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $State.InfSHA256 } |
                 Select-Object -First 1 -ExpandProperty FullName
             if (!$inf) { throw 'The original INF could not be located after staging the backup.' }
         }
-        & $driverTool bind $State.Instance $inf $State.DriverSection
+        & $driverTool bind $State.Instance $inf $State.DriverSection | Out-Host
         if ($LASTEXITCODE -notin 0,3010) { throw 'OEM driver recovery did not complete. Check the output and retry after any requested restart.' }
         $rebootRequested = ($LASTEXITCODE -eq 3010)
+        if ($rebootRequested) { return (Wait-OriginalAdapter $State.Instance $true) }
         $actual = Get-DeviceProperty $State.Instance 'DriverInfPath'
         if ($actual -notmatch '^oem\d+\.inf$') {
             if (Test-NativeBluetoothDriver $State.Instance) { return (Wait-OriginalAdapter $State.Instance $rebootRequested) }
@@ -703,9 +725,10 @@ function Restore-Adapter($State) {
         }
     } else {
         if ($actual -eq 'winusb.inf') {
-            & $driverTool restore $State.Instance
+            & $driverTool restore $State.Instance | Out-Host
             if ($LASTEXITCODE -notin 0,3010) { throw 'Legacy OEM driver recovery did not complete.' }
             $rebootRequested = ($LASTEXITCODE -eq 3010)
+            if ($rebootRequested) { return (Wait-OriginalAdapter $State.Instance $true) }
             $actual = Get-DeviceProperty $State.Instance 'DriverInfPath'
         }
         if ($actual -ne $State.Original -and !(Test-NativeBluetoothDriver $State.Instance)) {
@@ -751,17 +774,36 @@ function Remove-BackendService {
 }
 
 function Restore-OemState($State) {
-    $oemResult = Restore-Adapter $State
+    $oemResult = if (Test-OemRestartPending) { 'PendingReboot' } else { Restore-Adapter $State }
     if ($rebootPending -and (Test-Path -LiteralPath $rebootPending)) { Remove-Item -LiteralPath $rebootPending }
-    $State.Phase = 'Restored'
+    if ($oemResult -eq 'PendingReboot' -or (Test-Path -LiteralPath $oemRebootPending)) {
+        if (!(Test-Path -LiteralPath $oemRebootPending)) {
+            Set-Content -LiteralPath $oemRebootPending -Value 'Restart Windows to complete OEM recovery' -Encoding ASCII
+        }
+        $State.Phase = 'RestoringPendingReboot'
+        $oemResult = 'PendingReboot'
+    } elseif ($oemResult -eq 'Ready') {
+        $State.Phase = 'Restored'
+    } else {
+        throw 'OEM Bluetooth recovery could not be verified.'
+    }
     Write-Journal $State
     return $oemResult
 }
 
+function Request-OemRestart {
+    [Console]::Out.WriteLine('PODMOTION_ERR: Restart Windows to finish OEM Bluetooth recovery, then retry recovery or uninstall. Backups have been retained.')
+    exit 3010
+}
+
 function Complete-BackendRemoval($State) {
+    if ($State.Phase -ne 'Restored' -or (Test-Path -LiteralPath $oemRebootPending)) {
+        throw 'Verify OEM Bluetooth recovery before removing the service or backups.'
+    }
     Remove-BackendService
     Restore-WPods $State
     if ($rollback -and (Test-Path -LiteralPath $rollback)) { Remove-Item -LiteralPath $rollback }
+    if ($installing -and (Test-Path -LiteralPath $installing)) { Remove-Item -LiteralPath $installing }
     if ($runtimeStatus -and (Test-Path -LiteralPath $runtimeStatus)) { Remove-Item -LiteralPath $runtimeStatus }
     $State.Phase = 'Removed'
     Write-Journal $State
@@ -772,8 +814,14 @@ function Undo-FailedInstall($State, [bool]$ServiceCreated) {
     if (!$ServiceCreated -and (Get-Stage)) { throw 'A PodMotion service appeared during setup. Use uninstall to recover its state.' }
     Set-Content -LiteralPath $rollback -Value 'Installation failed' -Encoding ASCII
     if ($ServiceCreated) { Stop-Backend }
-    $null = Restore-OemState $State
+    if ((Restore-OemState $State) -eq 'PendingReboot') { return }
     Complete-BackendRemoval $State
+}
+
+function Undo-FailedUpdate($State) {
+    Set-Content -LiteralPath $rollback -Value 'Update failed' -Encoding ASCII
+    Stop-Backend
+    return (Restore-OemState $State)
 }
 
 function Get-ServiceProcessId {
@@ -826,7 +874,20 @@ function Wait-Online($State) {
     throw 'The backend did not finish enumerating the virtual Bluetooth adapter.'
 }
 
+function Register-Backend($State) {
+    $State.Phase = 'Installing'
+    Write-Journal $State
+    # A boot without the one-time activation argument must restore OEM until
+    # the Installed journal has committed. The service reads this protected marker.
+    Set-Content -LiteralPath $installing -Value 'Installing' -Encoding ASCII
+    $serviceExe = Join-Path $installRoot 'PodMotionRadioService.exe'
+    New-Service -Name $serviceName -DisplayName 'PodMotion Bluetooth Sensor Backend' -BinaryPathName ('"' + $serviceExe + '"') -StartupType Automatic | Out-Null
+}
+
 function Start-Backend($State, [switch]$ActivateWinUsbOnline) {
+    # Also repair older installations before any new driver binding.
+    & "$env:SystemRoot\System32\sc.exe" config $serviceName 'start=' 'auto' | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Windows could not configure automatic PodMotion startup.' }
     if ($ActivateWinUsbOnline) {
         & "$env:SystemRoot\System32\sc.exe" start $serviceName 'activate-winusb-online' | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'Windows could not start the PodMotion backend.' }
@@ -835,13 +896,10 @@ function Start-Backend($State, [switch]$ActivateWinUsbOnline) {
     }
     $readiness = Wait-Online $State
     Assert-WPodsIsolated
-    # Once the physical adapter uses WinUSB, Windows Bluetooth depends on this service at boot.
-    & "$env:SystemRoot\System32\sc.exe" config $serviceName 'start=' 'auto' | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'Windows could not configure automatic PodMotion startup.' }
     return $readiness
 }
 
-function Restore-LegacyOemAfterWPods {
+function Restore-LegacyOemAfterWPods($State) {
     if ($AdapterInstance -notmatch $usbInstancePattern) { return }
 
     $device = Get-PnpDevice -PresentOnly -InstanceId $AdapterInstance -ErrorAction SilentlyContinue
@@ -871,15 +929,14 @@ function Restore-LegacyOemAfterWPods {
     # Use the installed OEM INF. The legacy journal supplies its identity and digest.
     $inf = Join-Path "$env:SystemRoot\INF" $saved.Original
     if (!(Test-Path -LiteralPath $inf -PathType Leaf) -or (Get-FileHash -LiteralPath $inf).Hash -ne $saved.InfSHA256) { return }
-    $restore = [PSCustomObject]@{
-        Instance = $device.InstanceId
-        Original = $saved.Original
-        DriverSection = $saved.DriverSection
-        InfSHA256 = $saved.InfSHA256
-        Backup = $inf
-    }
+    $State.Instance = $device.InstanceId
+    $State.Original = $saved.Original
+    $State.DriverSection = $saved.DriverSection
+    $State.InfSHA256 = $saved.InfSHA256
+    $State.Backup = $inf
+    Write-Journal $State
     Write-Host 'Restoring the verified OEM driver left bound to WinUSB after WPods stopped.'
-    Restore-Adapter $restore
+    if ((Restore-OemState $State) -eq 'PendingReboot') { Request-OemRestart }
 }
 
 function Prepare-Install {
@@ -918,10 +975,11 @@ function Prepare-Install {
     Write-Journal $state
     try {
         Suspend-WPods $state
-        if ($state.WPods.Service) { Restore-LegacyOemAfterWPods }
+        if ($state.WPods.Service) { Restore-LegacyOemAfterWPods $state }
         Save-OriginalDriver $state
     } catch {
         $failure = $_
+        if (Test-Path -LiteralPath $oemRebootPending) { throw $failure }
         try {
             Restore-WPods $state
             $state.Phase = 'Removed'
@@ -932,15 +990,21 @@ function Prepare-Install {
     return $state
 }
 
+function Test-RecoverableInstall($State) {
+    return ($State.Phase -in 'Restored','RestoringPendingReboot','Installing') -or
+        ($State.Phase -eq 'Installed' -and ((Test-Path -LiteralPath $rollback) -or
+            (Test-Path -LiteralPath $oemRebootPending) -or (Test-Path -LiteralPath $installing)))
+}
+
 function Get-UpgradeDisposition {
+    # A same-boot OEM restart always takes precedence over probing other tools.
+    if (Test-OemRestartPending) { return 17 }
     $service = Get-Stage
     $hasJournal = Test-Path -LiteralPath $journal -PathType Leaf
     $wpodsNow = Get-WPodsState
-    if ($oemRebootPending -and (Test-Path -LiteralPath $oemRebootPending -PathType Leaf)) {
-        return 17
-    }
+    if ($wpodsNow.AppRunning) { return 14 }
     if (!$service -and !$hasJournal) {
-        if ($wpodsNow.AppRunning) { return 14 }
+        if (Test-Path -LiteralPath $oemRebootPending) { return 11 }
         if ($wpodsNow.Present -and !$ReplaceWPods) { return 15 }
         if ((Get-LegacyBackendState).Active) { return 13 }
         return 0
@@ -948,17 +1012,13 @@ function Get-UpgradeDisposition {
     if (!$hasJournal) { return 11 }
     $state = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
     if ($state.Phase -eq 'Removed' -and !$service) {
-        if ($wpodsNow.AppRunning) { return 14 }
+        if (Test-Path -LiteralPath $oemRebootPending) { return 11 }
         if ($wpodsNow.Present -and !$ReplaceWPods) { return 15 }
         if ((Get-LegacyBackendState).Active) { return 13 }
         return 0
     }
     $validBackup = $state.Instance -and (Test-OriginalDriverSource $state)
-    if ($validBackup -and (($state.Phase -eq 'Restored') -or
-        ($state.Phase -eq 'Installed' -and (Test-Path -LiteralPath $rollback -PathType Leaf)))) {
-        if ($wpodsNow.AppRunning) { return 14 }
-        return 16
-    }
+    if ($validBackup -and (Test-RecoverableInstall $state)) { return 16 }
     if (!$service -or $state.Phase -ne 'Installed' -or (Test-Path -LiteralPath $rollback) -or !$validBackup) {
         return 11
     }
@@ -1021,7 +1081,7 @@ try {
         }
         # After the OEM driver is restored and PodMotion is removed, WPods may
         # already have restarted before the final journal write could complete.
-        $resumeRemoval = $state.Phase -eq 'Restored' -and !(Get-Stage)
+        $resumeRemoval = $state.Phase -eq 'Restored' -and !(Get-Stage) -and !(Test-Path -LiteralPath $oemRebootPending)
         if (!$resumeRemoval) {
             Set-Content -LiteralPath $rollback -Value 'Manual recovery' -Encoding ASCII
             Stop-Backend
@@ -1029,7 +1089,7 @@ try {
             if ($wpods -and ($wpods.Status -ne 'Stopped' -or $wpods.StartType -ne 'Disabled') -and $state.Instance) {
                 throw 'WPodsService was re-enabled. Stop and disable it before retrying OEM Bluetooth recovery.'
             }
-            Restore-OemState $state
+            if ((Restore-OemState $state) -eq 'PendingReboot') { Request-OemRestart }
             Write-Host 'The original adapter driver is restored. Allow Windows time to reconnect Bluetooth devices.'
         }
         if ($Action -eq 'EmergencyRestore') {
@@ -1044,6 +1104,10 @@ try {
     Confirm-BootPolicy
 
     if ($Action -eq 'Update') {
+        if (Test-OemRestartPending) { Request-OemRestart }
+        if ($state -and (Test-RecoverableInstall $state)) {
+            throw 'Finish OEM recovery or run Install -RecoverLatched before updating the backend.'
+        }
         if (!$state -or $state.Phase -ne 'Installed' -or !(Get-Stage)) {
             throw 'The PodMotion backend is not currently in the Installed state. Run -Action Install first.'
         }
@@ -1053,10 +1117,10 @@ try {
         if (!(Test-OriginalDriverSource $state)) { throw 'The original Bluetooth driver source is unavailable.' }
         try {
             Stop-Backend -KeepAdapter
+            if (Test-Path -LiteralPath $oemRebootPending) { throw 'OEM recovery requires a restart.' }
             Copy-BackendFiles
             if (Test-Path -LiteralPath $runtimeStatus) { Remove-Item -LiteralPath $runtimeStatus }
             if (Test-Path -LiteralPath $rollback) { Remove-Item -LiteralPath $rollback }
-            if (Test-Path -LiteralPath $oemRebootPending) { Remove-Item -LiteralPath $oemRebootPending }
             Set-Content -LiteralPath $log -Value ''
             Protect-BackendPath $log
             $readiness = Start-Backend $state
@@ -1069,30 +1133,24 @@ try {
         } catch {
             $failure = $_
             try {
-                Set-Content -LiteralPath $rollback -Value 'Update failed' -Encoding ASCII
-                Stop-Backend
-                $null = Restore-Adapter $state
-                $state.Phase = 'Restored'
-                Write-Journal $state
+                if ((Undo-FailedUpdate $state) -eq 'PendingReboot') { Request-OemRestart }
             } catch { Write-Warning "Automatic recovery needs attention. Run PodMotionRestore.exe or EmergencyRestoreBluetooth.bat. $($_.Exception.Message)" }
             throw $failure
         }
     }
 
-    if ($Action -eq 'Install' -and $RecoverLatched -and $state -and
-        (($state.Phase -eq 'Restored') -or ($state.Phase -eq 'Installed' -and (Test-Path -LiteralPath $rollback)))) {
+    if ($Action -eq 'Install' -and $RecoverLatched -and $state -and (Test-RecoverableInstall $state)) {
         $savedInstance = $state.Instance
         $savedHadWPods = [bool]($state.WPods -and ($state.WPods.Service -or $state.WPods.Present))
         Set-Content -LiteralPath $rollback -Value 'Recovering latched installation' -Encoding ASCII
         Stop-Backend
         $oemState = Restore-OemState $state
-        if ($oemState -eq 'PendingReboot') {
-            throw 'Restart Windows to finish restoring the original Bluetooth driver, then run setup again.'
-        }
+        if ($oemState -eq 'PendingReboot') { Request-OemRestart }
         Complete-BackendRemoval $state
         if (!$AdapterInstance -and $savedInstance) { $AdapterInstance = $savedInstance }
         if ($savedHadWPods) { $ReplaceWPods = $true }
     }
+    if (Test-Path -LiteralPath $oemRebootPending) { throw 'Finish OEM recovery before installing the backend.' }
     if ($state -and $state.Phase -notin 'Removed','Prepared') { throw 'Recover the previous installation with -Action Uninstall first.' }
     if ($Action -eq 'Install') { Confirm-UsbipDriver }
     if (!$state -or $state.Phase -eq 'Removed') { $state = Prepare-Install }
@@ -1106,7 +1164,11 @@ try {
     }
     if (Get-Stage) { throw 'The PodMotion service already exists.' }
     if ((Get-DeviceProperty $state.Instance 'DriverInfPath') -ne $state.Original) { throw 'The backed-up physical driver has changed. Uninstall and prepare the adapter again.' }
-    Confirm-PinnedFile (Join-Path "$env:SystemRoot\INF" $state.Original) $state.InfSHA256
+    $activeOriginalInf = Join-Path "$env:SystemRoot\INF" $state.Original
+    if (!(Test-Path -LiteralPath $activeOriginalInf -PathType Leaf)) {
+        throw "The backed-up Bluetooth driver '$($state.Original)' is no longer present at '$activeOriginalInf'. Re-select or reinstall your Bluetooth adapter driver in Device Manager, then run setup again."
+    }
+    Confirm-PinnedFile $activeOriginalInf $state.InfSHA256
     if ($state.Original -ne 'bth.inf') { Confirm-PinnedFile $state.Backup $state.InfSHA256 }
     $serviceCreated = $false
     try {
@@ -1124,15 +1186,12 @@ try {
         if (Test-Path -LiteralPath $runtimeStatus) { Remove-Item -LiteralPath $runtimeStatus }
         if (Test-Path -LiteralPath $rollback) { Remove-Item -LiteralPath $rollback }
         if (Test-Path -LiteralPath $rebootPending) { Remove-Item -LiteralPath $rebootPending }
-        if (Test-Path -LiteralPath $oemRebootPending) { Remove-Item -LiteralPath $oemRebootPending }
-        $state.Phase = 'Installing'
-        Write-Journal $state
-        $serviceExe = Join-Path $installRoot 'PodMotionRadioService.exe'
-        New-Service -Name $serviceName -DisplayName 'PodMotion Bluetooth Sensor Backend' -BinaryPathName ('"' + $serviceExe + '"') -StartupType Manual | Out-Null
+        Register-Backend $state
         $serviceCreated = $true
         $readiness = Start-Backend $state -ActivateWinUsbOnline
         $state.Phase = 'Installed'
         Write-Journal $state
+        Remove-Item -LiteralPath $installing
         if ($readiness -eq 'PendingReboot') {
             Write-Output 'The backend is installed. Restart Windows to finish activating the WinUSB adapter.'
         } else {
@@ -1142,6 +1201,7 @@ try {
         $failure = $_.Exception.Message
         try {
             Undo-FailedInstall $state $serviceCreated
+            if ($state.Phase -eq 'RestoringPendingReboot') { Request-OemRestart }
         } catch {
             throw "$failure Automatic recovery needs attention. Use PodMotionRestore.exe or uninstall to finish recovery. $($_.Exception.Message)"
         }

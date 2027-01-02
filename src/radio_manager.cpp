@@ -92,7 +92,7 @@ public:
         snap_.pid = GetCurrentProcessId();
     }
 
-    void publish(backend_status::Phase phase, std::string_view stage,
+    bool publish(backend_status::Phase phase, std::string_view stage,
                  unsigned port = 0, unsigned failures = 0, bool bump_session = false) noexcept {
         try {
             if (bump_session) ++snap_.session;
@@ -111,13 +111,15 @@ public:
                 out.flush();
                 if (!out) {
                     DeleteFileW(tmp.c_str());
-                    return;
+                    return false;
                 }
             }
             if (!MoveFileExW(tmp.c_str(), file_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 DeleteFileW(tmp.c_str());
+                return false;
             }
-        } catch (...) {}
+            return true;
+        } catch (...) { return false; }
     }
 
 private:
@@ -757,7 +759,17 @@ public:
             throw std::runtime_error("The installed radio configuration is invalid");
         const auto vendor = adapter::vendor(*product);
 
+        // Only the installer starts us with the one-time activation argument.
+        // On the next boot an uncommitted first install must never rebind WinUSB.
+        const bool interrupted = !try_online_activation && std::filesystem::exists(directory_ / L"installing.flag");
+        if (interrupted) {
+            log << "Interrupted first install; restoring OEM Bluetooth\n" << std::flush;
+            std::ofstream(rollback) << "Interrupted first install\n";
+        }
+
         const auto restore = [&]() -> OemRestoreResult {
+            // Only setup may clear this marker after a verified reboot and PnP check.
+            if (std::filesystem::exists(oem_reboot_pending)) return OemRestoreResult::reboot_required;
             require_idle_wpods();
             const auto current = driver_inf(instance);
             bool reboot_requested = false;
@@ -766,7 +778,7 @@ public:
             }
             const auto after = driver_inf(instance);
             const bool exact_original = !_wcsicmp(after.c_str(), original.c_str());
-            if (!exact_original && !native_bluetooth_driver_active(instance)) {
+            if (!reboot_requested && !exact_original && !native_bluetooth_driver_active(instance)) {
                 status_writer.publish(backend_status::Phase::rollback_failed, "oem-inf-mismatch");
                 throw std::runtime_error("OEM Bluetooth recovery incomplete. Use EmergencyRestoreBluetooth.bat.");
             }
@@ -784,8 +796,6 @@ public:
                         break;
                     }
                     if ((dev_status & DN_STARTED) && dev_problem == 0 && !reboot_requested) {
-                        std::error_code ec;
-                        std::filesystem::remove(oem_reboot_pending, ec);
                         log << "Restored the original Windows Bluetooth driver\n" << std::flush;
                         return OemRestoreResult::ready;
                     }
@@ -797,6 +807,7 @@ public:
                 {
                     std::ofstream marker(oem_reboot_pending, std::ios::trunc);
                     marker << "Windows requested a restart to finish restoring the original Bluetooth driver\n" << std::flush;
+                    if (!marker) throw std::runtime_error("Could not record the requested OEM restart");
                 }
                 log << "Windows requested a restart to finish restoring the original Bluetooth driver (status=0x"
                     << std::hex << dev_status << std::dec << ", problem=" << dev_problem << ")\n" << std::flush;
@@ -814,20 +825,31 @@ public:
         bool virtual_reset_pending = false;
         ULONGLONG missing_ude_since = 0;
         bool waiting = false;
+        unsigned handled_power = 0;
         while (events.running()) {
             if (events.suspended) {
                 WaitForSingleObject(events.stop.get(), 500);
                 continue;
             }
-            if (WaitForSingleObject(events.refresh.get(), 0) == WAIT_OBJECT_0) {
+            // serve_radio may already have consumed the auto-reset wakeup.
+            WaitForSingleObject(events.refresh.get(), 0);
+            const auto power_before = events.power_changes.load();
+            if (power_before != handled_power) {
+                handled_power = power_before;
+                try_online_activation = false;
                 failures = 0;
+                startup_reset_available = true;
+                virtual_reset_available = true;
+                virtual_reset_pending = false;
                 missing_ude_since = 0;
+                waiting = false;
+                log << "System power state resumed; re-arming Bluetooth recovery\n" << std::flush;
+                status_writer.publish(backend_status::Phase::retrying, "power-resume");
                 WaitForSingleObject(events.stop.get(), 1800);
                 continue;
             }
             const bool present = physical_present(instance);
-            const auto power_before = events.power_changes.load();
-            if (std::filesystem::exists(rollback)) {
+            if (interrupted || std::filesystem::exists(rollback) || std::filesystem::exists(oem_reboot_pending)) {
                 if (!present) {
                     status_writer.publish(backend_status::Phase::waiting_adapter, "rollback-adapter-absent", 0, failures);
                     WaitForSingleObject(events.stop.get(), 2000);
@@ -899,13 +921,16 @@ public:
                     }
                 }
                 if (!events.running() || events.suspended) continue;
-                if (std::exchange(virtual_reset_pending, false) && events.power_changes == power_before) {
+                const bool did_virtual_reset =
+                    std::exchange(virtual_reset_pending, false) && events.power_changes == power_before;
+                if (did_virtual_reset) {
                     status_writer.publish(backend_status::Phase::retrying, "restarting-usbip-controller", 0, failures);
                     restart_usbip_controller(usbip, events, power_before, log);
                     if (!events.running() || events.suspended || !service_running(L"usbip2_ude")) continue;
                 }
-                // Intel firmware can re-enumerate during startup. Retry attachment before cycling the port.
-                if (winusb && adapter::startup_port_reset_due(vendor, failures) &&
+                // Intel firmware can re-enumerate during startup. Retry attachment before cycling the port,
+                // and let an idle USB/IP controller restart try one clean attach before cycling physical USB.
+                if (!did_virtual_reset && winusb && adapter::startup_port_reset_due(vendor, failures) &&
                     std::exchange(startup_reset_available, false)) {
                     status_writer.publish(backend_status::Phase::retrying, "resetting-usb-port", 0, failures);
                     interface = reset_winusb(instance, events, power_before, log, true);
@@ -922,8 +947,7 @@ public:
                     throw std::runtime_error("The commissioned WinUSB interface did not appear");
                 }
                 const auto pre_existing_virtual = snapshot_virtual_bt_instances(instance);
-                bool ready = false;
-                ULONGLONG ready_since = 0;
+                backend_status::RadioReadiness health(GetTickCount64());
                 std::size_t logged_relay_offset = 0;
                 const auto flush_relay_diagnostics = [&](std::string_view relay_output) {
                     if (logged_relay_offset >= relay_output.size()) return;
@@ -943,8 +967,6 @@ public:
                         pos = end + 1;
                     }
                 };
-                const auto attempt_started = GetTickCount64();
-                auto last_ready = attempt_started;
                 status_writer.publish(backend_status::Phase::enumerating, "attaching-usbip", 0, failures, true);
                 serve_radio(
                     job_.get(), events.stop.get(), directory_, usbip, interface, log, events.refresh.get(),
@@ -958,59 +980,54 @@ public:
                             throw std::runtime_error("Bluetooth device path or USB/IP controller changed");
                         }
                         const auto now = GetTickCount64();
-                        if (!ready && (relay_exited || now - attached_at >= 4000) &&
+                        if (!health.ready && (relay_exited || now - attached_at >= 4000) &&
                             relay_output.find("First USB/IP transfer received") == std::string_view::npos) {
                             log << "No USB transfers after attach (" << (now - attached_at) << " ms); "
                                 << describe_usbip_children() << '\n' << std::flush;
-                            startup_reset_available = false;
                             virtual_reset_pending = std::exchange(virtual_reset_available, false);
                             failure_stage = "no-usb-transfers";
                             throw std::runtime_error("USB/IP imported the Bluetooth adapter but Windows sent no USB transfers");
                         }
                         if (relay_exited) {
-                            if (!ready) log << "Bluetooth relay exited during enumeration; " << describe_usbip_children()
+                            if (!health.ready) log << "Bluetooth relay exited during enumeration; " << describe_usbip_children()
                                             << '\n' << std::flush;
-                            failure_stage = ready ? "relay-disconnected" : "relay-exited-during-enum";
+                            failure_stage = health.ready ? "relay-disconnected" : "relay-exited-during-enum";
                             return false;
                         }
-                        if (virtual_radio_ready(instance, attached_port, pre_existing_virtual) && radio_pipe_ready()) {
-                            last_ready = now;
-                            if (!ready_since) ready_since = now;
-                            if (!ready && now - ready_since >= 2500) {
+                        const bool healthy = virtual_radio_ready(instance, attached_port, pre_existing_virtual) && radio_pipe_ready();
+                        const bool was_published = health.published_ready;
+                        if (health.stable(healthy, now)) {
+                            if (!health.published_ready) {
                                 std::error_code ec;
                                 std::filesystem::remove(reboot_pending, ec);
-                                std::filesystem::remove(oem_reboot_pending, ec);
-                                status_writer.publish(backend_status::Phase::ready, "bluetooth-ready", attached_port, failures);
-                                flush_relay_diagnostics(relay_output);
-                                log << "Bluetooth adapter is ready\n" << std::flush;
-                                ready = true;
+                                health.published_ready = status_writer.publish(backend_status::Phase::ready, "bluetooth-ready", attached_port, failures);
+                                if (health.published_ready) log << "Bluetooth adapter is ready\n" << std::flush;
                                 startup_reset_available = false;
                             }
-                            if (ready) flush_relay_diagnostics(relay_output);
-                            if (ready && now - attempt_started >= 60000) failures = 0;
+                            flush_relay_diagnostics(relay_output);
+                            if (now - *health.ready_since >= 60000) failures = 0;
                         } else {
-                            if (ready) {
+                            if (was_published) {
                                 status_writer.publish(backend_status::Phase::enumerating, "virtual-radio-unready", attached_port, failures);
                             }
-                            ready_since = 0;
-                            if (now - last_ready >= (ready ? 15000u : 40000u)) {
+                            if (!healthy && health.timed_out(now)) {
                                 log << "Virtual Bluetooth enumeration timed out; "
                                     << describe_usbip_children() << '\n' << std::flush;
-                                failure_stage = ready ? "virtual-radio-lost" : "enumeration-timeout";
+                                failure_stage = health.ready ? "virtual-radio-lost" : "enumeration-timeout";
                                 throw std::runtime_error("The USB/IP Bluetooth adapter did not enumerate or no longer responds");
                             }
                         }
-                        return ready;
+                        return health.published_ready;
                     });
                 if (events.running() && !events.suspended) {
-                    if (events.power_changes != power_before) failures = 0;
-                    else if (physical_present(instance)) ++failures;
+                    if (events.power_changes != power_before) continue;
+                    if (physical_present(instance)) ++failures;
                     status_writer.publish(backend_status::Phase::retrying, failure_stage, 0, failures);
                     if (!virtual_reset_pending) WaitForSingleObject(events.stop.get(), 1500);
                 }
             } catch (const std::exception& e) {
-                if (events.power_changes != power_before) failures = 0;
-                else if (events.running() && !events.suspended && physical_present(instance)) ++failures;
+                if (events.power_changes != power_before) continue;
+                if (events.running() && !events.suspended && physical_present(instance)) ++failures;
                 status_writer.publish(backend_status::Phase::retrying, failure_stage, 0, failures);
                 log << e.what() << '\n' << std::flush;
             }
@@ -1146,7 +1163,7 @@ public:
             if (!raw_log) throw std::runtime_error("Cannot open the radio service log");
             TimestampedLogBuf ts_buf(raw_log.rdbuf());
             std::ostream log(&ts_buf);
-            log << "PodMotionRadioService v0.3.8 starting (online_activation="
+            log << "PodMotionRadioService v0.3.9 starting (online_activation="
                 << (try_online_activation ? 1 : 0) << ")\n" << std::flush;
             report(SERVICE_RUNNING);
             try { RadioManager{}.run(events_, log, try_online_activation); }

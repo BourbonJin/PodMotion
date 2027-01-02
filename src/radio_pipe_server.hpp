@@ -49,8 +49,8 @@ private:
 class AapPipe {
 public:
     explicit AapPipe(Link& link) : link_(link), data_ready_(false), pipe_(make_pipe()) {
-        link_.set_listener([this] { SetEvent(data_ready_.get()); });
         try {
+            link_.set_listener([this] { SetEvent(data_ready_.get()); });
             thread_ = std::jthread([this](std::stop_token stop) { serve(stop); });
         } catch (...) {
             link_.set_listener({});
@@ -104,8 +104,14 @@ private:
                 return true;
             }
             if (!pending_) return false;
+            const BOOL ok = GetOverlappedResult(pipe_, &overlapped_, &bytes, FALSE);
+            if (!ok && GetLastError() == ERROR_IO_INCOMPLETE) {
+                cancel();
+                SetLastError(ERROR_IO_INCOMPLETE);
+                return false;
+            }
             pending_ = false;
-            return GetOverlappedResult(pipe_, &overlapped_, &bytes, FALSE) != FALSE;
+            return ok != FALSE;
         }
 
         void cancel() noexcept {
@@ -126,13 +132,13 @@ private:
     };
 
     static HANDLE make_pipe() {
+        const auto pipe_name = active_radio_pipe();
         PSECURITY_DESCRIPTOR descriptor = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)",
                                                                    SDDL_REVISION_1, &descriptor, nullptr))
             throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
                                     "Create local relay security descriptor");
         SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
-        const auto pipe_name = active_radio_pipe();
         const auto pipe = CreateNamedPipeW(pipe_name.c_str(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS, 1, 8192, 8192, 0, &security);
@@ -168,10 +174,10 @@ private:
         return completed != FALSE;
     }
 
-    bool send(HANDLE cancelled, const Buffer& message) {
+    bool send(HANDLE cancelled, const Buffer& message, DWORD timeout = 1000) {
         DWORD sent = 0;
         return pipe_io(Io::write, write_event_.get(), cancelled, const_cast<std::uint8_t*>(message.data()),
-                       static_cast<DWORD>(message.size()), 1000, sent) && sent == message.size();
+                       static_cast<DWORD>(message.size()), timeout, sent) && sent == message.size();
     }
 
     static Buffer status_message(std::uint8_t kind, DWORD code) {
@@ -194,19 +200,24 @@ private:
         std::uint64_t address = 0;
         for (unsigned i = 0; i < 6; ++i) address |= std::uint64_t(data[2 + i]) << (i * 8);
         const DWORD error = address ? open_error(link_.open(address, stop)) : ERROR_INVALID_PARAMETER;
-        const auto opened = status_message(2, error);
         if (error != ERROR_SUCCESS) {
-            (void)send(cancelled, opened);
+            (void)send(cancelled, status_message(2, error));
             return;
         }
         struct CloseChannel {
             Link& link;
             ~CloseChannel() { link.close(); }
         } close{link_};
-        if (!send(cancelled, opened)) return;
+        if (!send(cancelled, status_message(2, error))) return;
 
         bool stream_configured = false;
         const auto config_deadline = Clock::now() + 5s;
+        const auto budget_ms = [&]() -> DWORD {
+            if (stop.stop_requested()) return 0;
+            if (stream_configured) return 1000;
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(config_deadline - Clock::now());
+            return static_cast<DWORD>(std::clamp(left, 0ms, 1000ms).count());
+        };
         AsyncPipeRead reader(pipe_, read_event_.get());
         if (!reader.start(data)) return;
 
@@ -218,27 +229,35 @@ private:
             return true;
         };
 
-        while (!stop.stop_requested()) {
-            while (reader.has_immediate()) {
+        constexpr unsigned quota = 8;
+        while (budget_ms()) {
+            for (unsigned n = 0; n < quota && reader.has_immediate(); ++n) {
+                if (!budget_ms()) return;
                 DWORD bytes = 0;
                 if (!reader.finish(bytes) || !handle_client_packet(bytes) || !reader.start(data)) return;
             }
-            while (const auto packet = link_.receive()) {
+            for (unsigned n = 0; n < quota; ++n) {
+                const auto timeout = budget_ms();
+                if (!timeout) return;
+                const auto packet = link_.receive();
+                if (!packet) break;
                 Buffer framed{0};
                 framed.insert(framed.end(), packet->begin(), packet->end());
-                if (!send(cancelled, framed)) return;
+                if (!send(cancelled, framed, timeout)) return;
+                if (n + 1 == quota) SetEvent(data_ready_.get());
             }
             if (!link_.ready()) {
                 reader.cancel();
-                const auto ended = status_message(1, ERROR_DEVICE_NOT_CONNECTED);
+                const auto ended = status_message(1, link_.control_fault() ? ERROR_IO_DEVICE : ERROR_DEVICE_NOT_CONNECTED);
                 (void)send(cancelled, ended);
                 return;
             }
-            if (!stream_configured && Clock::now() >= config_deadline) return;
+            if (reader.has_immediate()) continue;
 
             HANDLE waits[] = {read_event_.get(), data_ready_.get(), cancelled};
-            const DWORD which = WaitForMultipleObjects(3, waits, FALSE, 1000);
+            const DWORD which = WaitForMultipleObjects(3, waits, FALSE, budget_ms());
             if (which == WAIT_OBJECT_0) {
+                if (!budget_ms()) return;
                 DWORD bytes = 0;
                 if (!reader.finish(bytes) || !handle_client_packet(bytes) || !reader.start(data)) return;
             } else if (which != WAIT_OBJECT_0 + 1 && which != WAIT_TIMEOUT) {
@@ -253,9 +272,22 @@ private:
             const std::stop_callback interrupt(stop, [&] { SetEvent(cancelled.get()); });
             while (!stop.stop_requested()) {
                 DWORD bytes = 0;
-                if (!pipe_io(Io::connect, read_event_.get(), cancelled.get(), nullptr, 0, INFINITE, bytes)) break;
-                serve_client(cancelled.get(), stop);
-                FlushFileBuffers(pipe_);
+                if (!pipe_io(Io::connect, read_event_.get(), cancelled.get(), nullptr, 0, INFINITE, bytes)) {
+                    DisconnectNamedPipe(pipe_);
+                    if (WaitForSingleObject(cancelled.get(), 50) != WAIT_TIMEOUT) break;
+                    continue;
+                }
+                try {
+                    serve_client(cancelled.get(), stop);
+                    // Let a legacy peer consume the final status and close. A
+                    // synchronous flush could wait forever on an unread pipe.
+                    if (!stop.stop_requested()) {
+                        std::uint8_t tail{};
+                        (void)pipe_io(Io::read, read_event_.get(), cancelled.get(), &tail, 1, 250, bytes);
+                    }
+                } catch (const std::exception&) {
+                    OutputDebugStringW(L"PodMotion: AAP client session failed\n");
+                }
                 DisconnectNamedPipe(pipe_);
             }
         } catch (const std::exception&) {

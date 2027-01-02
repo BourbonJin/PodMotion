@@ -43,6 +43,10 @@ jobs:
       - name: Cross-compile Windows x64 targets on macOS
         if: runner.os == 'macOS'
         run: make -B all radio radio-fixture radio-setup radio-manager
+      - name: Verify cross-built PE versions and relay isolation
+        if: runner.os == 'macOS'
+        shell: pwsh
+        run: ./tests/release_binaries_test.ps1 -Fixture build/radio_fixture.exe
 
   windows-packages:
     name: Windows x64 packages
@@ -90,6 +94,9 @@ jobs:
           if (!$make) { $make = Get-Command make.exe }
           & $make.Source "LLVM_MINGW=$env:LLVM_MINGW" installer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check release binaries against the isolated fixture
+        shell: pwsh
+        run: ./tests/release_binaries_test.ps1 -BinaryDirectory build/release-win64 -RadioDirectory build/release-win64 -Fixture build/radio_fixture.exe
       - uses: actions/upload-artifact@v4
         with:
           name: PodMotion-windows-x64

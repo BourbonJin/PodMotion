@@ -30,21 +30,28 @@ public:
     static constexpr double max_frame_speed_deg_s = 14.0;
     static constexpr double max_gyro_stationary_deg_s = 12.0;  // allows static raw MEMS ZRO, rejects active turns
     static constexpr double stride_seconds = 0.40;
-    static constexpr double max_stride_speed_deg_s = 1.15;     // accommodates +-0.3 deg breathing, rejects active pans
-    static constexpr double max_stationary_tilt_span_deg = 0.90;
-    static constexpr double max_yaw_corridor_margin_deg = 0.85;
-    static constexpr double max_fit_rms_residual_deg = 0.36;
-    static constexpr double max_window_rate_deg_s = 0.38;      // symmetric pre-EMA gate avoiding breathing truncation bias
+    static constexpr double max_stride_speed_deg_s = 1.05;     // accommodates +-0.3 deg breathing, rejects active pans
+    static constexpr double max_stationary_tilt_span_deg = 0.65;
+    static constexpr double max_yaw_corridor_margin_deg = 0.65;
+    static constexpr double max_fit_rms_residual_deg = 0.28;
+    static constexpr double max_window_rate_deg_s = 0.30;      // symmetric pre-EMA gate above 0.25 deg/s ceiling
     static constexpr double max_bias_rate_deg_s = 0.25;        // 15 deg/min physical MEMS gyro ceiling
+    static constexpr double min_bias_deadband_deg_s = 0.015;   // below ~67 s/deg sits inside human noise floor
+    static constexpr double max_hann_rect_diff_deg_s = 0.025;  // rejects center-only slouches overweighted by Hann
+    static constexpr double max_half_rate_diff_deg_s = 0.068;  // rejects one-half posture shifts across 12s window
+    static constexpr double min_half_confirm_deg_s = 0.005;    // both 6s halves must share sign for non-zero lock
+    static constexpr double steady_outlier_gap_deg_s = 0.05;   // require 2 windows before large shifts once locked
 
     static constexpr double post_motion_settle_seconds = 0.60;
     static constexpr double learn_max_yaw_deg = 10.0;
     static constexpr double learn_max_pitch_deg = 12.0;
     static constexpr double learn_max_roll_deg = 10.0;
-    static constexpr double initial_window_seconds = 4.0;
-    static constexpr double steady_window_seconds = 4.0;
-    static constexpr double initial_alpha = 0.70;
-    static constexpr double steady_alpha = 0.40;
+    // A 12.0 s Hann window places the entire 0.20-0.40 Hz (12-24 breaths/min) resting human
+    // breathing band outside the main lobe (<= 0.005 deg/s leakage vs +-0.274 deg/s at 4.0 s).
+    static constexpr double initial_window_seconds = 12.0;
+    static constexpr double steady_window_seconds = 12.0;
+    static constexpr double initial_alpha = 0.90;
+    static constexpr double steady_alpha = 0.35;
 
     static constexpr double hud_bleed_delay_seconds = 3.0;
     static constexpr double hud_bleed_max_yaw_deg = 3.0;
@@ -58,6 +65,7 @@ public:
         bleed_offset_ = 0.0;
         has_prev_ = false;
         window_active_ = false;
+        pending_rate_.reset();
         learn_settle_seconds_ = 0.0;
         reset_bleed();
         prev_ts1_.reset();
@@ -164,6 +172,7 @@ private:
     void reset_learning() noexcept {
         learn_settle_seconds_ = 0.0;
         window_active_ = false;
+        pending_rate_.reset();
     }
 
     void reset_bleed() noexcept {
@@ -232,6 +241,11 @@ private:
         sum_tt_ = 0.0;
         sum_ty_ = 0.0;
         sum_yy_ = 0.0;
+        rect_n_ = 0.0;
+        rect_t_ = rect_y_ = rect_tt_ = rect_ty_ = 0.0;
+        half1_n_ = half2_n_ = 0.0;
+        half1_t_ = half1_y_ = half1_tt_ = half1_ty_ = 0.0;
+        half2_t_ = half2_y_ = half2_tt_ = half2_ty_ = 0.0;
     }
 
     void update_learning_window(const motion::Rotation& q, double pitch_deg, double roll_deg, double dt) noexcept {
@@ -270,7 +284,7 @@ private:
         const double target_window = has_estimate_ ? steady_window_seconds : initial_window_seconds;
         const double phase = std::clamp(window_s / target_window, 0.0, 1.0);
         const double s = std::sin(std::numbers::pi * phase);
-        const double w = s * s;  // Hann taper: unbiased on linear drift, -32 dB breathing sidelobe rejection
+        const double w = s * s;  // Hann taper over 12s: <= 0.005 deg/s breathing leakage across 0.20-0.40 Hz
 
         ++sample_count_;
         sum_w_ += w;
@@ -280,24 +294,89 @@ private:
         sum_ty_ += w * window_s * rel_yaw;
         sum_yy_ += w * rel_yaw * rel_yaw;
 
-        if (window_s < target_window || sample_count_ < 25 || sum_w_ <= 1.0) return;
+        rect_n_ += 1.0;
+        rect_t_ += window_s;
+        rect_y_ += rel_yaw;
+        rect_tt_ += window_s * window_s;
+        rect_ty_ += window_s * rel_yaw;
+
+        if (window_s <= target_window * 0.5) {
+            half1_n_ += 1.0;
+            half1_t_ += window_s;
+            half1_y_ += rel_yaw;
+            half1_tt_ += window_s * window_s;
+            half1_ty_ += window_s * rel_yaw;
+        } else {
+            half2_n_ += 1.0;
+            half2_t_ += window_s;
+            half2_y_ += rel_yaw;
+            half2_tt_ += window_s * window_s;
+            half2_ty_ += window_s * rel_yaw;
+        }
+
+        if (window_s < target_window || sample_count_ < 60 || sum_w_ <= 1.0) return;
 
         const double mean_t = sum_t_ / sum_w_;
         const double mean_y = sum_y_ / sum_w_;
         const double s_tt = sum_tt_ - sum_w_ * mean_t * mean_t;
-        if (s_tt > 1e-6) {
+        const double r_tt = rect_n_ > 2.0 ? rect_tt_ - rect_t_ * rect_t_ / rect_n_ : 0.0;
+        const double h1_tt = half1_n_ > 10.0 ? half1_tt_ - half1_t_ * half1_t_ / half1_n_ : 0.0;
+        const double h2_tt = half2_n_ > 10.0 ? half2_tt_ - half2_t_ * half2_t_ / half2_n_ : 0.0;
+        if (s_tt > 1e-6 && r_tt > 1e-6 && h1_tt > 1e-6 && h2_tt > 1e-6) {
             const double s_ty = sum_ty_ - sum_w_ * mean_t * mean_y;
             const double s_yy = sum_yy_ - sum_w_ * mean_y * mean_y;
             const double rate = s_ty / s_tt;
             const double rss = std::max(0.0, s_yy - rate * s_ty);
             const double rms_residual = std::sqrt(rss / sum_w_);
 
-            if (std::abs(rate) <= max_window_rate_deg_s && rms_residual <= max_fit_rms_residual_deg) {
-                const double alpha = has_estimate_ ? steady_alpha : initial_alpha;
-                bias_rate_deg_s_ += alpha * (rate - bias_rate_deg_s_);
-                bias_rate_deg_s_ = std::clamp(bias_rate_deg_s_, -max_bias_rate_deg_s, max_bias_rate_deg_s);
-                has_estimate_ = true;
+            const double rect_rate = (rect_ty_ - rect_t_ * rect_y_ / rect_n_) / r_tt;
+            const double h1_rate = (half1_ty_ - half1_t_ * half1_y_ / half1_n_) / h1_tt;
+            const double h2_rate = (half2_ty_ - half2_t_ * half2_y_ / half2_n_) / h2_tt;
+
+            const bool linear_uniform =
+                std::abs(rate) <= max_window_rate_deg_s &&
+                rms_residual <= max_fit_rms_residual_deg &&
+                std::abs(rate - rect_rate) <= max_hann_rect_diff_deg_s &&
+                std::abs(h1_rate - h2_rate) <= max_half_rate_diff_deg_s;
+
+            if (linear_uniform) {
+                if (std::abs(rate) < min_bias_deadband_deg_s) {
+                    // 12 continuous seconds of verified zero hardware drift: clear any stale bias cleanly.
+                    pending_rate_.reset();
+                    bias_rate_deg_s_ = 0.0;
+                    has_estimate_ = false;
+                } else {
+                    const double sgn = rate >= 0.0 ? 1.0 : -1.0;
+                    const double min_half = std::min(sgn * h1_rate, sgn * h2_rate);
+                    const double avg_half = 0.5 * (sgn * h1_rate + sgn * h2_rate);
+                    const bool both_halves_confirm =
+                        min_half >= min_half_confirm_deg_s && avg_half >= 0.45 * std::abs(rate);
+                    if (both_halves_confirm) {
+                        if (!has_estimate_) {
+                            pending_rate_.reset();
+                            bias_rate_deg_s_ = std::clamp(initial_alpha * rate, -max_bias_rate_deg_s, max_bias_rate_deg_s);
+                            has_estimate_ = true;
+                        } else if (std::abs(rate - bias_rate_deg_s_) <= steady_outlier_gap_deg_s) {
+                            pending_rate_.reset();
+                            bias_rate_deg_s_ += steady_alpha * (rate - bias_rate_deg_s_);
+                            bias_rate_deg_s_ = std::clamp(bias_rate_deg_s_, -max_bias_rate_deg_s, max_bias_rate_deg_s);
+                        } else if (pending_rate_ && std::abs(rate - *pending_rate_) <= steady_outlier_gap_deg_s) {
+                            const double avg = 0.5 * (*pending_rate_ + rate);
+                            pending_rate_.reset();
+                            bias_rate_deg_s_ += initial_alpha * (avg - bias_rate_deg_s_);
+                            bias_rate_deg_s_ = std::clamp(bias_rate_deg_s_, -max_bias_rate_deg_s, max_bias_rate_deg_s);
+                        } else {
+                            pending_rate_ = rate;
+                        }
+                    } else {
+                        pending_rate_.reset();
+                    }
+                }
+            } else {
+                pending_rate_.reset();
             }
+        } else {
+            pending_rate_.reset();
         }
         start_window(q, pitch_deg, roll_deg);
     }
@@ -322,12 +401,18 @@ private:
     double sum_w_ = 0.0;
     double sum_t_ = 0.0, sum_y_ = 0.0;
     double sum_tt_ = 0.0, sum_ty_ = 0.0, sum_yy_ = 0.0;
+    double rect_n_ = 0.0;
+    double rect_t_ = 0.0, rect_y_ = 0.0, rect_tt_ = 0.0, rect_ty_ = 0.0;
+    double half1_n_ = 0.0, half2_n_ = 0.0;
+    double half1_t_ = 0.0, half1_y_ = 0.0, half1_tt_ = 0.0, half1_ty_ = 0.0;
+    double half2_t_ = 0.0, half2_y_ = 0.0, half2_tt_ = 0.0, half2_ty_ = 0.0;
     double learn_settle_seconds_ = 0.0;
     double bleed_seconds_ = 0.0;
     double bleed_anchor_yaw_ = 0.0;
     double bleed_anchor_pitch_ = 0.0;
     double bleed_anchor_roll_ = 0.0;
     double bias_rate_deg_s_ = 0.0;
+    std::optional<double> pending_rate_{};
     double bias_offset_ = 0.0;
     double bleed_offset_ = 0.0;
 };

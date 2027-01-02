@@ -5,6 +5,11 @@
 
 namespace client_i18n {
 
+inline constexpr const wchar_t* excessive_nod(bool english) noexcept {
+    return english ? L"Nod exceeded 40°. Try a smaller tilt of 15° to 35° in each direction."
+                   : L"点头幅度超过 40°。请从平视位置分别抬头和低头 15° 至 35°，再试一次。";
+}
+
 struct Strings {
     // Top bar
     const wchar_t* lang_toggle_badge;
@@ -128,6 +133,7 @@ struct Strings {
     const wchar_t* tracking_live_title;
     const wchar_t* hold_zero_detail;
     const wchar_t* tracking_live_detail;
+    const wchar_t* sampling_still_50hz;
     const wchar_t* centering_ref_title;
     const wchar_t* centering_ref_detail;
     const wchar_t* waiting_frames_title;
@@ -287,6 +293,7 @@ inline constexpr Strings zh_cn_strings{
     L"已锁定零位", L"已回中", L"实时采样中",
     L"松开回中快捷键即可恢复姿态输出。",
     L"移动头部查看姿态。可在「输出」查看 UDP 端口。",
+    L"设备当前仍以约 50 Hz 输出，已保留你的采样率设置。",
     L"正在建立基准", L"戴好耳机，平视前方并保持静止。",
     L"等待姿态数据", L"确认耳机已戴好并保持连接，客户端会继续等待数据。",
     L"请手动打开 Windows 设置 → 蓝牙和设备。",
@@ -406,6 +413,7 @@ inline constexpr Strings en_us_strings{
     L"Zero Locked", L"Recentered", L"Streaming Live Pose",
     L"Release the recenter hotkey to resume live orientation.",
     L"Move your head to preview pose. Configure UDP ports in Output.",
+    L"The device is still streaming at about 50 Hz. Your rate setting is unchanged.",
     L"Establishing Reference", L"Keep your AirPods on and hold still while looking straight ahead.",
     L"Waiting for Sensor Frames", L"Ensure both buds are worn and connected; waiting for motion packets.",
     L"Open Windows Settings -> Bluetooth & devices manually.",

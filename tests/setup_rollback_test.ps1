@@ -12,7 +12,8 @@ $parseErrors = $null
 $syntax = [Management.Automation.Language.Parser]::ParseFile($setup, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw ($parseErrors | Out-String) }
 $fnNames = @(
-    'Undo-FailedInstall','Restore-OemState','Complete-BackendRemoval','Start-Backend',
+    'Undo-FailedInstall','Restore-OemState','Complete-BackendRemoval','Register-Backend','Start-Backend',
+    'Undo-FailedUpdate','Test-OemRestartPending','Test-RecoverableInstall',
     'Read-RuntimeStatus','Wait-Online','Test-UsbipKernelReady','Confirm-UsbipDriver','Invoke-InstallUsbip',
     'Wait-OriginalAdapter','Get-UpgradeDisposition','Test-OriginalDriverSource',
     'Save-OriginalDriver','Restore-Adapter','Test-PhysicalAdapter','Remove-ObsoleteOemBackups',
@@ -34,6 +35,9 @@ function Stop-Backend { $script:steps.Add('stop') }
 function Restore-Adapter($State) {
     $script:steps.Add('oem')
     if ($script:failAt -eq 'oem') { throw 'OEM driver recovery failed' }
+    if ($script:failAt -eq 'pending') { return 'PendingReboot' }
+    if ($script:failAt -eq 'marker') { Set-Content -LiteralPath $oemRebootPending -Value 'Reboot needed' }
+    if ($script:failAt -eq 'verified') { Remove-Item -LiteralPath $oemRebootPending }
     return 'Ready'
 }
 function Remove-BackendService {
@@ -88,6 +92,7 @@ $script:steps = [Collections.Generic.List[string]]::new()
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("PodMotion.SetupTest." + $PID)
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 $rollback = Join-Path $tempRoot 'rollback.flag'
+$installing = Join-Path $tempRoot 'installing.flag'
 $rebootPending = Join-Path $tempRoot 'reboot-required.flag'
 $oemRebootPending = Join-Path $tempRoot 'oem-reboot-required.flag'
 $runtimeStatus = Join-Path $tempRoot 'runtime-status.ini'
@@ -125,6 +130,51 @@ try {
     Write-Output 'First-install rollback and recovery retry checks passed.'
 
     $serviceName = 'PodMotionSetupFixture'
+    $installRoot = $tempRoot
+    function New-Service($Name, $DisplayName, $BinaryPathName, $StartupType) {
+        Assert-Result ($Name -eq $serviceName -and $StartupType -eq 'Automatic' -and
+            $script:journalPhase -eq 'Installing' -and (Test-Path -LiteralPath $installing)) 'Recovery must be armed before service registration.'
+        $script:servicePresent = $true
+    }
+    $state = Reset-Case $false
+    Register-Backend $state
+    Assert-Result ($servicePresent -and (Test-Path -LiteralPath $installing)) 'Interrupted install must retain its boot recovery marker.'
+    Undo-FailedInstall $state $true
+    Assert-Result (!(Test-Path -LiteralPath $installing)) 'Completed rollback must clear the interrupted install marker.'
+    $script:lastBoot = (Get-Date).AddHours(-1)
+    function Get-CimInstance { [PSCustomObject]@{ LastBootUpTime = $script:lastBoot } }
+    foreach ($reason in 'pending','marker') {
+        foreach ($actionUnderTest in 'Install','Update','Uninstall') {
+            $state = Reset-Case $true $reason
+            $backup = Join-Path $installRoot 'oem-backup-03030303030303030303030303030303'
+            New-Item -ItemType Directory -Path $backup | Out-Null
+            switch ($actionUnderTest) {
+                'Install' { Undo-FailedInstall $state $true }
+                'Update' {
+                    $state.Phase = 'Installed'
+                    Assert-Result ((Undo-FailedUpdate $state) -eq 'PendingReboot') 'Update lost the OEM restart result.'
+                }
+                'Uninstall' {
+                    $state.Phase = 'Installed'
+                    Assert-Result ((Restore-OemState $state) -eq 'PendingReboot') 'Uninstall lost the OEM restart result.'
+                }
+            }
+            Assert-Result ($journalPhase -eq 'RestoringPendingReboot' -and $servicePresent -and
+                !(Test-Path -LiteralPath $rebootPending) -and (Test-Path -LiteralPath $oemRebootPending) -and
+                (Test-Path -LiteralPath $backup) -and $steps -notcontains 'wpods') 'Pending OEM reboot must retain recovery resources.'
+            $blocked = $false
+            try { Complete-BackendRemoval $state } catch { $blocked = $true }
+            Assert-Result ($blocked -and $servicePresent) 'Cleanup must reject an unverified OEM driver.'
+            $script:failAt = 'verified'
+            Assert-Result ((Restore-OemState $state) -eq 'PendingReboot') 'Same-boot retry cannot clear a 3010 result.'
+            $script:lastBoot = (Get-Date).AddMinutes(1)
+            Assert-Result ((Restore-OemState $state) -eq 'Ready') 'Post-reboot recovery must recheck the driver.'
+            Complete-BackendRemoval $state
+            Assert-Result ($journalPhase -eq 'Removed' -and !$servicePresent -and !(Test-Path -LiteralPath $backup)) 'Verified restart must allow cleanup.'
+            $script:lastBoot = (Get-Date).AddHours(-1)
+        }
+    }
+    Write-Output 'Install, Update and Uninstall preserve OEM backups until a verified reboot.'
     $sc = "$env:SystemRoot\System32\sc.exe"
     Set-Alias -Name $sc -Value Invoke-TestServiceConfig -Scope Script
     $mock = Get-Command -Name $sc
@@ -134,14 +184,15 @@ try {
         $steps.Clear()
         $result = Start-Backend ([PSCustomObject]@{ Readiness = $readiness })
         Assert-Result ($result -eq $readiness) 'Setup must preserve the driver restart result.'
-        Assert-Result (($steps -join ',') -eq 'start,wait,isolate,auto') 'Setup must configure automatic startup after checking readiness and WPods isolation.'
+        Assert-Result (($steps -join ',') -eq 'auto,start,wait,isolate') 'Automatic startup must precede driver activation.'
 
         $steps.Clear()
         $result = Start-Backend ([PSCustomObject]@{ Readiness = $readiness }) -ActivateWinUsbOnline
         Assert-Result ($result -eq $readiness) 'First setup must preserve the restart result after online activation.'
-        Assert-Result (($steps -join ',') -eq 'start-online,wait,isolate,auto') 'First setup must try online activation before waiting for readiness.'
+        Assert-Result (($steps -join ',') -eq 'auto,start-online,wait,isolate') 'First setup must arm boot recovery before online activation.'
     }
     $script:scExit = 5
+    $steps.Clear()
     $reported = $false
     try {
         Start-Backend ([PSCustomObject]@{ Readiness = 'Ready' }) | Out-Null
@@ -149,7 +200,7 @@ try {
         if ($_.Exception.Message -ne 'Windows could not configure automatic PodMotion startup.') { throw }
         $reported = $true
     }
-    Assert-Result $reported 'Setup silently ignored a service config failure.'
+    Assert-Result ($reported -and ($steps -join ',') -eq 'auto') 'Service config failure must prevent takeover.'
     Write-Output 'Online activation, automatic startup and driver restart checks passed.'
 
     # Restore real functions under test after Start-Backend mock checks
@@ -228,6 +279,7 @@ try {
     Write-Output 'PM-003 USB/IP same-boot reboot persistence check passed.'
 
     # --- PM-005: OEM driver recovery distinguishes Ready vs PendingReboot ---
+    function Get-CimInstance { [PSCustomObject]@{ LastBootUpTime = $script:lastBoot } }
     function Test-DeviceNeedsRestart([string]$Instance) { $script:oemNeedsRestart }
     function Get-PnpDevice { [PSCustomObject]@{ Status = $script:oemPnpStatus } }
     $script:oemNeedsRestart = $true
@@ -237,7 +289,10 @@ try {
 
     $script:oemNeedsRestart = $false
     $script:oemPnpStatus = 'OK'
+    Assert-Result ((Wait-OriginalAdapter 'fixture') -eq 'PendingReboot') 'PnP OK before restart must not clear the marker.'
+    $script:lastBoot = (Get-Date).AddMinutes(1)
     $oemRes2 = Wait-OriginalAdapter 'USB\VID_0489&PID_E111&MI_00\AABBCCDDEEFF' $false
+    $script:lastBoot = (Get-Date).AddHours(-1)
     Assert-Result ($oemRes2 -eq 'Ready' -and !(Test-Path -LiteralPath $oemRebootPending)) 'Started OEM device must clear oem-reboot-required.flag.'
     Write-Output 'PM-005 OEM recovery pending-reboot check passed.'
 
@@ -245,20 +300,59 @@ try {
     $fakeInf = Join-Path $tempRoot 'mtkbtfilter.inf'
     Set-Content -LiteralPath $fakeInf -Value '[Version]' -Encoding ASCII
     $fakeHash = (Get-FileHash -LiteralPath $fakeInf -Algorithm SHA256).Hash
-    function Get-WPodsState { [PSCustomObject]@{ AppRunning = $false; Present = $false } }
-    function Get-LegacyBackendState { [PSCustomObject]@{ Active = $false } }
-    function Get-Stage { [PSCustomObject]@{ Status = 'Stopped' } }
+    $script:wpodsRunning = $script:wpodsPresent = $script:legacyActive = $script:hasService = $false
+    function Get-WPodsState { [PSCustomObject]@{ AppRunning = $script:wpodsRunning; Present = $script:wpodsPresent } }
+    function Get-LegacyBackendState { [PSCustomObject]@{ Active = $script:legacyActive } }
+    function Get-Stage { if ($script:hasService) { [PSCustomObject]@{ Status = 'Stopped' } } }
+    $ReplaceWPods = $false
+    Assert-Result ((Get-UpgradeDisposition) -eq 0) 'Empty state must allow a clean installation.'
+    $script:legacyActive = $true
+    Assert-Result ((Get-UpgradeDisposition) -eq 13) 'Legacy service must select migration.'
+    $script:legacyActive = $false
+    $script:wpodsPresent = $true
+    Assert-Result ((Get-UpgradeDisposition) -eq 15) 'WPods isolation requires authorization.'
+    $ReplaceWPods = $true
+    $script:wpodsRunning = $true
+    Assert-Result ((Get-UpgradeDisposition) -eq 14) 'A running WPods app must block replacement.'
+    $script:wpodsRunning = $script:wpodsPresent = $false
+    $script:hasService = $true
+    Assert-Result ((Get-UpgradeDisposition) -eq 11) 'Service without journal must block setup.'
     @{
         Phase = 'Installed'
         Instance = 'USB\VID_0489&PID_E111&MI_00\AABBCCDDEEFF'
         Backup = $fakeInf
         InfSHA256 = $fakeHash
     } | ConvertTo-Json | Set-Content -LiteralPath $journal -Encoding UTF8
+    Remove-Item -LiteralPath $rollback -ErrorAction SilentlyContinue
+    $AdapterInstance = 'different'
+    Assert-Result ((Get-UpgradeDisposition) -eq 12) 'Upgrade must not silently replace the configured adapter.'
+    $AdapterInstance = ''
+    Assert-Result ((Get-UpgradeDisposition) -eq 10) 'Healthy installation must use the in-place update.'
     Set-Content -LiteralPath $rollback -Value 'Repeated failures' -Encoding ASCII
     Assert-Result ((Get-UpgradeDisposition) -eq 16) 'Latched rollback with valid backup must return 16 for installer recovery.'
     Set-Content -LiteralPath $oemRebootPending -Value 'Reboot needed' -Encoding ASCII
     Assert-Result ((Get-UpgradeDisposition) -eq 17) 'Pending OEM reboot must return 17 so setup prompts for Windows restart.'
-    Write-Output 'PM-007 CheckUpgrade recovery disposition checks passed.'
+    $script:lastBoot = (Get-Date).AddMinutes(1)
+    foreach ($phase in 'RestoringPendingReboot','Installing') {
+        $saved = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+        $saved.Phase = $phase
+        $saved | ConvertTo-Json | Set-Content -LiteralPath $journal -Encoding UTF8
+        Assert-Result ((Get-UpgradeDisposition) -eq 16) 'Interrupted transactions must be recoverable after reboot.'
+    }
+    Remove-Item -LiteralPath $oemRebootPending
+    $script:lastBoot = (Get-Date).AddHours(-1)
+    $wizard = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'installer/PodMotion.iss'))
+    foreach ($code in 10..17) {
+        Assert-Result ($wizard.Contains("UpgradeCheck = $code then")) "Installer is missing CheckUpgrade result $code."
+    }
+    foreach ($key in 'ErrNeedRebootOem','ErrUninstallReboot','RecoverBackend','ErrAdapterMismatch','ErrWPodsConflict') {
+        foreach ($locale in 'english','chinesesimplified') {
+            Assert-Result ($wizard.Contains("$locale.$key=")) "Missing installer message $locale.$key."
+        }
+    }
+    Assert-Result ($wizard -match '(?s)UpgradeCheck = 16 then\s+RecoverLatchedMode := True.*?UpgradeCheck = 17 then\s+begin\s+NeedsRestart := True;') 'Recovery and restart dispositions must remain distinct.'
+    Assert-Result ($wizard -match '(?s)usUninstall then.*?Status = 3010 then.*?ErrUninstallReboot.*?Abort;') 'Uninstaller must abort before deleting recovery files.'
+    Write-Output 'PM-007 CheckUpgrade 0, 10-17 and bilingual installer recovery checks passed.'
 
     . ([scriptblock]::Create($astFunctions['Restore-Adapter']))
     $installRoot = Join-Path $tempRoot 'backend'
@@ -330,6 +424,7 @@ try {
         $steps.Clear()
         $script:oemNeedsRestart = $false
         $script:oemPnpStatus = 'OK'
+        $script:lastBoot = (Get-Date).AddMinutes(1)
         Assert-Result ((Restore-Adapter $state) -eq 'Ready' -and $steps.Count -eq 0 -and
             !(Test-Path -LiteralPath $oemRebootPending)) 'Started inbox driver must be accepted without another bind.'
         Remove-ObsoleteOemBackups (Join-Path $keepBackup 'saved.inf')
@@ -342,12 +437,25 @@ try {
         Assert-Result ((Get-UpgradeDisposition) -eq 10) 'An inbox-backed installation must support normal upgrades.'
         Set-Content -LiteralPath $rollback -Value 'Repeated failures' -Encoding ASCII
         Assert-Result ((Get-UpgradeDisposition) -eq 16) 'Inbox-backed latched recovery must be retryable.'
-        Write-Output 'Inbox Bluetooth preparation, recovery, and upgrade checks passed.'
+
+        # Missing published OEM INF (e.g. C:\Windows\INF\oem164.inf deleted on disk) must fail cleanly before takeover.
+        $script:fixtureInf = 'oem164.inf'
+        $missingInfError = ''
+        try {
+            $missingState = [PSCustomObject]@{ Phase = 'Preparing'; Instance = ''; Original = ''; DriverSection = '';
+                InfSHA256 = ''; Backup = ''; HardwareIds = @(); LocationPaths = @(); DriverVersion = ''; DriverProvider = '' }
+            Save-OriginalDriver $missingState
+        } catch {
+            $missingInfError = $_.Exception.Message
+        }
+        Assert-Result ($missingInfError -match 'oem164\.inf' -and $missingInfError -match 'Device Manager') 'Missing OEM INF must report actionable Device Manager guidance.'
+        $script:fixtureInf = 'bth.inf'
+        Write-Output 'Inbox Bluetooth preparation, recovery, upgrade, and missing-INF checks passed.'
     } finally { $env:SystemRoot = $previousSystemRoot }
 
     # --- Legacy BIOS / Secure Boot off boot-policy compatibility check ---
     . ([scriptblock]::Create($astFunctions['Confirm-BootPolicy']))
-    $fakeBcdPath = Join-Path $env:SystemRoot 'System32\bcdedit.exe'
+    $fakeBcdPath = "$env:SystemRoot\System32\bcdedit.exe"
     $script:fakeBcdLines = @('identifier              {current}', 'testsigning             No')
     $script:fakeCodeIntegrity = $true
     function Invoke-FakeBcdEdit { $script:LASTEXITCODE = 0; $script:fakeBcdLines }

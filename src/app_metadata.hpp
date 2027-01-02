@@ -12,11 +12,12 @@
 #include <string>
 #include <string_view>
 
+#include "sample_rate.hpp"
 #include "udp_telemetry.hpp"
 
 namespace app_meta {
 inline constexpr wchar_t product_name[] = L"PodMotion";
-inline constexpr wchar_t version_string[] = L"0.3.8";
+inline constexpr wchar_t version_string[] = L"0.3.9";
 inline constexpr wchar_t window_title[] = L"PodMotion";
 
 inline constexpr wchar_t opentrack_download_url[] =
@@ -44,6 +45,7 @@ struct DiagnosticInput {
     unsigned target_rate_hz = 50;
     int udp_error = 0;
     std::uint8_t translation_mode = 0;
+    motion::SamplingStatus sampling{};
 };
 
 inline std::string redacted_service_log_tail(std::istream& log) {
@@ -157,6 +159,14 @@ inline std::wstring build_redacted_diagnostics(const DiagnosticInput& in, std::i
     out += std::to_wstring(in.active_service);
     out += L"\r\nStream: ";
     out += metrics;
+    if (in.sampling.sent_interval_us) {
+        const auto& rate = in.sampling;
+        out += L"\r\nSampling: requested_interval_us=" + std::to_wstring(rate.requested_interval_us)
+             + L" sent_interval_us=" + std::to_wstring(rate.sent_interval_us)
+             + L" observed_interval_us=" + (rate.observed_interval_us ? std::to_wstring(rate.observed_interval_us) : L"unknown")
+             + L" generation=" + std::to_wstring(rate.generation)
+             + L" retries=" + std::to_wstring(rate.retried ? 1 : 0);
+    }
     out += L"\r\nUDP: ";
     out += telemetry::format_endpoint_summary(in.udp);
     if (in.udp_error != 0) {

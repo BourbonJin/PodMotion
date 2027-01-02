@@ -74,6 +74,36 @@ inline std::string sanitize_stage_token(std::string_view raw) {
     return out;
 }
 
+// One USB/IP attachment. A brief loss must re-arm the warm-up period
+// without reverting to the more generous first-enumeration timeout.
+struct RadioReadiness {
+    bool ready = false;
+    bool published_ready = false;
+    std::optional<std::uint64_t> ready_since;
+    std::uint64_t unstable_since;
+
+    explicit RadioReadiness(std::uint64_t now) : unstable_since(now) {}
+
+    bool stable(bool healthy, std::uint64_t now) {
+        if (!healthy) {
+            // Stable polling is five seconds apart. Give a loss its full
+            // recovery window from the first bad poll, not the last good one.
+            if (published_ready) unstable_since = now;
+            ready_since.reset();
+            published_ready = false;
+            return false;
+        }
+        if (!ready_since) ready_since = now;
+        if (now - *ready_since < 2500) return false;
+        ready = true;
+        return true;
+    }
+
+    bool timed_out(std::uint64_t now) const {
+        return now - unstable_since >= (ready ? 15000u : 40000u);
+    }
+};
+
 struct RuntimeSnapshot {
     std::uint32_t pid = 0;
     std::uint64_t session = 0;

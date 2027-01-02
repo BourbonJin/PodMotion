@@ -32,7 +32,7 @@ inline constexpr std::array<std::size_t, 2> validation_phases{5, 7};
 using Samples = std::array<std::vector<motion::Rotation>, phases.size() - 1>;
 using ValidationMotions = std::array<std::vector<motion::Rotation>, validation_phases.size()>;
 
-enum class Failure { unstable, inconsistent, verification, moving_yaw };
+enum class Failure { unstable, inconsistent, verification, moving_yaw, excessive_nod };
 
 struct Fit {
     head_pose::Vector turn_right, look_up;
@@ -71,12 +71,14 @@ inline head_pose::Vector horizontal(const head_pose::Vector& axis, const head_po
     return {axis[0] - vertical*up[0], axis[1] - vertical*up[1], axis[2] - vertical*up[2]};
 }
 
-inline std::optional<head_pose::Vector> nod_axis(const motion::Rotation& neutral, const motion::Rotation& held, bool upward) {
+inline std::optional<head_pose::Vector> nod_axis(const motion::Rotation& neutral, const motion::Rotation& held,
+                                                 bool upward, Failure* error = nullptr) {
     const auto change = head_pose::relative_rotation(neutral, held);
     const auto plane = horizontal({change.x, change.y, change.z}, head_pose::world_up(neutral));
     const auto length = std::sqrt(head_pose::dot(plane, plane));
     constexpr double degrees = 180.0 / std::numbers::pi;
     const auto angle = 2 * std::atan2(length, std::abs(change.w)) * degrees;
+    if (angle > 40 && error) *error = Failure::excessive_nod;
     if (angle < 8 || angle > 40) return std::nullopt;
     const double sign = upward == (change.w >= 0) ? 1 : -1;
     return head_pose::Vector{sign*plane[0]/length, sign*plane[1]/length, sign*plane[2]/length};
@@ -164,10 +166,11 @@ inline std::variant<Fit, Failure> fit_quick(const std::vector<motion::Rotation>&
     const auto down_mean = steady_mean(down_samples, 25);
     if (!neutral_mean || !up_mean || !down_mean) return Failure::unstable;
 
-    const auto up_nod = nod_axis(*neutral_mean, *up_mean, true);
-    const auto down_nod = nod_axis(*neutral_mean, *down_mean, false);
+    auto error = Failure::inconsistent;
+    const auto up_nod = nod_axis(*neutral_mean, *up_mean, true, &error);
+    const auto down_nod = nod_axis(*neutral_mean, *down_mean, false, &error);
     if (!up_nod || !down_nod || head_pose::dot(*up_nod, *down_nod) < std::cos(18 * std::numbers::pi / 180))
-        return Failure::inconsistent;
+        return error;
 
     const auto& a = *up_nod;
     const auto& b = *down_nod;
@@ -204,7 +207,6 @@ public:
     static constexpr auto step_timeout = 12s;
     static constexpr double max_hold_jitter_deg = 2.5;
     static constexpr double min_nod_deg = 10.0;
-    static constexpr double max_nod_deg = 42.0;
     static constexpr double max_center_tilt_deg = 8.0;
 
     enum class Status { waiting, holding, finished };
@@ -253,10 +255,11 @@ public:
         const double plane_len = std::sqrt(head_pose::dot(plane, plane));
         constexpr double degrees = 180.0 / std::numbers::pi;
         const double tilt_deg = 2.0 * std::atan2(plane_len, std::abs(change.w)) * degrees;
-        const bool in_range = tilt_deg >= min_nod_deg && tilt_deg <= max_nod_deg;
+        // Judge excessive tilt on a steady hold, not on a transient overshoot.
+        const bool tilted = tilt_deg >= min_nod_deg;
 
         if (step_ == 1) {
-            if (!in_range) {
+            if (!tilted) {
                 reset_hold();
                 up_samples_.clear();
                 return {Status::waiting, step_, base_progress(), std::nullopt, step_started_ + step_timeout};
@@ -264,8 +267,9 @@ public:
             return collect_hold(q, now, nod_hold, 25, up_samples_, [&]() -> std::optional<Failure> {
                 const auto up_mean = steady_mean(up_samples_, 25);
                 if (!up_mean) return Failure::unstable;
-                up_dir_ = nod_axis(*neutral_mean_, *up_mean, true);
-                if (!up_dir_) return Failure::inconsistent;
+                auto error = Failure::inconsistent;
+                up_dir_ = nod_axis(*neutral_mean_, *up_mean, true, &error);
+                if (!up_dir_) return error;
                 step_ = 2;
                 step_started_ = now;
                 reset_hold();
@@ -276,7 +280,7 @@ public:
         if (step_ == 2) {
             // Require pitch in the opposite direction of step 1 so we don't re-trigger while still looking up.
             const double sign = change.w >= 0 ? -1.0 : 1.0;
-            const bool opposite_side = in_range && plane_len > 1e-6 &&
+            const bool opposite_side = tilted && plane_len > 1e-6 &&
                 head_pose::dot({sign * plane[0] / plane_len, sign * plane[1] / plane_len, sign * plane[2] / plane_len},
                                *up_dir_) > std::cos(45.0 * std::numbers::pi / 180.0);
             if (!opposite_side) {

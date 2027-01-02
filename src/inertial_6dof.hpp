@@ -11,6 +11,7 @@
 
 #include "head_pose.hpp"
 #include "motion.hpp"
+#include "sample_rate.hpp"
 
 namespace inertial_6dof {
 
@@ -39,7 +40,7 @@ class Estimator {
 public:
     static constexpr double accel_scale_ms2 = 9.80665 / 1024.0;      // Q10 g -> m/s^2
     static constexpr double gyro_scale_deg_s = 180.0 / (512.0 * 3.14159265358979323846);  // Q9 rad/s -> deg/s
-    static constexpr double ts1_ticks_per_sec = 3'913'250.0;         // ~78,265 ticks per 20 ms
+    static constexpr double ts1_ticks_per_sec = motion::ts1_ticks_per_sec;
     static constexpr std::size_t glrt_window = 3;                    // ~60 ms at 50 Hz
 
     struct Config {

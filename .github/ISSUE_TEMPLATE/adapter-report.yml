@@ -11,8 +11,8 @@ body:
   - type: input
     id: windows-version
     attributes:
-      label: Windows 11 Version & Build
-      placeholder: "e.g. Windows 11 24H2 / 26H2 (OS Build 26100.xxxx)"
+      label: Windows 10 / 11 Version & Build
+      placeholder: "e.g. Windows 11 24H2 / 26H2 or Windows 10 22H2 (OS Build 26100.xxxx / 19045.xxxx)"
     validations:
       required: true
   - type: input

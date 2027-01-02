@@ -108,6 +108,11 @@ jobs:
           & $make.Source "LLVM_MINGW=$env:LLVM_MINGW" installer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify production relay isolation and packaged checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./tests/release_binaries_test.ps1 -BinaryDirectory build/release-win64 -RadioDirectory build/release-win64 -Fixture build/radio_fixture.exe
           $files = @('PodMotion-Setup-x64.exe', 'PodMotion-win64.zip')
           $lines = foreach ($f in $files) {
             $p = Join-Path 'build' $f
@@ -115,9 +120,9 @@ jobs:
             $hash = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $f"
           }
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path 'build') 'PodMotion-SHA256SUMS.txt'), $lines, $utf8NoBom)
-          Get-Content -LiteralPath 'build/PodMotion-SHA256SUMS.txt'
+          $manifest = Get-Content -LiteralPath 'build/PodMotion-SHA256SUMS.txt'
+          if (($manifest -join "`n") -cne ($lines -join "`n")) { throw 'Package manifest mismatch.' }
+          $manifest
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4

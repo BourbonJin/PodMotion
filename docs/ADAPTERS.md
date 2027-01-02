@@ -31,6 +31,6 @@ For common questions about motherboard M.2 Bluetooth lanes, secondary USB dongle
 
 When testing a new USB Bluetooth controller or AirPods model:
 
-1. Keep a wired mouse and keyboard connected, confirm **Secure Boot is ON** and **TestSigning is OFF**, and verify that your original OEM Bluetooth driver is active before running Setup.
+1. Keep a wired mouse and keyboard connected, confirm **TestSigning is OFF** (and **Secure Boot is ON** on UEFI systems), and verify that your original OEM Bluetooth driver is active on Windows 10 (2004+) / Windows 11 x64 before running Setup.
 2. Submit your findings via the **[Bluetooth Adapter & AirPods Compatibility Report](https://github.com/BourbonJin/PodMotion/issues/new?template=adapter-report.yml)** issue template or the text template in [CONTRIBUTING.md](../CONTRIBUTING.md).
 3. **Privacy Reminder**: Use the client's **Copy Diagnostics** button to generate a pre-redacted summary, and scrub any raw Bluetooth MAC addresses (replace with `AABBCCDDEEFF`), USB serial numbers, or personal device names before posting logs.

@@ -19,6 +19,7 @@
 
 #include "battery.hpp"
 #include "head_pose.hpp"
+#include "sample_rate.hpp"
 #include "udp_telemetry.hpp"
 
 namespace tracker {
@@ -55,14 +56,18 @@ public:
     ~Stream();
     Stream(const Stream&) = delete;
     Stream& operator=(const Stream&) = delete;
-    void select_service(std::uint8_t service);
+    void select_source(motion::SensorSource source);
+    void select_service(std::uint8_t service) { select_source({service}); }
     void set_interval(std::uint32_t interval_us);
-    void nudge_service();
+    void nudge_service(bool retry = false);
+    void observe_rate(std::uint32_t ts1, motion::RateVerifier::Clock::time_point now) { rate_.observe(ts1, now); }
+    bool retry_due() const { return rate_.retry_due(); }
+    const motion::SamplingStatus& sampling() const { return rate_.status(); }
     void request_remotehid_devices();
-    void enable_remotehid(motion::RemoteHidTarget target);
-    bool remotehid_active() const { return remotehid_target_.has_value(); }
-    std::uint8_t service() const { return service_; }
-    std::uint32_t interval_us() const { return interval_us_; }
+    void enable_remotehid(motion::RemoteHidTarget target) { select_source({motion::remotehid_service_marker, target}); }
+    bool remotehid_active() const { return service() == motion::remotehid_service_marker; }
+    std::uint8_t service() const { return control_.target().service; }
+    std::uint32_t interval_us() const { return sampling().sent_interval_us; }
     motion::Bytes receive(std::span<std::uint8_t> buffer, DWORD timeout_ms);
 private:
     void send_packet(motion::Bytes bytes, HANDLE cancel);
@@ -70,11 +75,8 @@ private:
     HANDLE channel_ = INVALID_HANDLE_VALUE;
     HANDLE io_event_ = nullptr;
     HANDLE stop_;
-    std::uint8_t service_;
-    std::uint32_t interval_us_ = default_sample_interval_us;
-    std::uint8_t sequence_ = 1;
-    std::optional<motion::RemoteHidTarget> remotehid_target_{};
-    std::uint8_t remotehid_gen_ = 0;
+    motion::SensorControl control_;
+    motion::RateVerifier rate_;
 };
 
 enum class State { centering, waiting, tracking };
@@ -91,6 +93,7 @@ struct Update {
     std::uint8_t service = 16;
     double yaw_drift_rate = 0;
     int udp_error = 0;
+    motion::SamplingStatus sampling{};
 };
 
 struct Controls {

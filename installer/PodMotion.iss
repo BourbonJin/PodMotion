@@ -12,8 +12,10 @@
 [Setup]
 AppId={{B48E2A5C-7D1F-49E3-9B6A-3D2C8E40F7A1}
 AppName=PodMotion
-AppVersion=0.3.8
+AppVersion=0.3.9
 AppCopyright=Copyright (C) 2026 BourbonJin and PodMotion contributors. GPL-3.0-only.
+VersionInfoVersion=0.3.9.0
+VersionInfoProductVersion=0.3.9.0
 DefaultDirName={autopf}\PodMotion
 DisableDirPage=yes
 UsePreviousAppDir=no
@@ -69,8 +71,20 @@ chinesesimplified.TagStandard=标准 HCI
 english.TagStandard=Standard HCI
 chinesesimplified.ErrIncompleteState=检测到未完成的蓝牙后台安装记录，请先运行卸载程序或恢复原厂蓝牙工具后再安装。
 english.ErrIncompleteState=An incomplete PodMotion backend record was detected. Run Uninstall or Restore OEM Bluetooth first before reinstalling.
-chinesesimplified.ErrNeedRebootOem=已切回原厂蓝牙驱动，请先重新启动 Windows 恢复系统蓝牙，随后再次运行安装程序。
-english.ErrNeedRebootOem=The original Bluetooth driver has been selected. Restart Windows to finish restoring system Bluetooth, then run this installer again.
+chinesesimplified.ErrAdapterMismatch=已配置的蓝牙控制器与所选设备不同。请先完成原厂驱动恢复和卸载，再更换控制器。
+english.ErrAdapterMismatch=The selected controller differs from the configured one. Restore the original driver and uninstall before changing controllers.
+chinesesimplified.ErrWPodsConflict=检测到 WPods。请先退出并停用它，再重新运行安装程序。
+english.ErrWPodsConflict=WPods was detected. Exit and disable it before running Setup again.
+chinesesimplified.ErrUpgradeCheck=无法确定现有蓝牙后台状态。请查看安装日志。
+english.ErrUpgradeCheck=Setup could not determine the current Bluetooth backend state. Check the setup log.
+chinesesimplified.RecoverBackend=检测到未完成的安装或回滚。安装程序会先核验原厂蓝牙驱动，确认控制器正常后再重新安装后台。
+english.RecoverBackend=Setup detected an interrupted installation or rollback. It will verify the original driver and controller before reinstalling the backend.
+chinesesimplified.ErrUninstallReboot=原厂蓝牙恢复需要重启。已保留程序、服务和驱动备份。请重启 Windows 后再次卸载，以核验控制器并完成清理。
+english.ErrUninstallReboot=Bluetooth recovery requires a restart. Setup kept the program, service and driver backups. Restart Windows and run Uninstall again to verify the controller and finish cleanup.
+chinesesimplified.OemRestartTitle=重启后继续恢复蓝牙
+english.OemRestartTitle=Restart to finish Bluetooth recovery
+chinesesimplified.ErrNeedRebootOem=原厂蓝牙驱动恢复尚未完成，已保留驱动备份。请先重启 Windows，再运行安装程序以核验控制器。
+english.ErrNeedRebootOem=Original Bluetooth driver recovery is pending. Driver backups are retained. Restart Windows and run Setup again to verify the controller.
 chinesesimplified.ErrNeedRebootUsbip=签名 USB/IP 驱动已安装，请先重新启动 Windows，随后再次运行本安装程序完成激活。
 english.ErrNeedRebootUsbip=Restart Windows and run this installer again to finish activating the signed USB/IP driver.
 chinesesimplified.ErrUsbipFailed=无法校验或安装内置的签名 USB/IP 驱动依赖：
@@ -129,6 +143,7 @@ var
   MigrateLegacyMode: Boolean;
   RecoverLatchedMode: Boolean;
   BackendFailed: Boolean;
+  OemRestartRequired: Boolean;
   LastScriptError: String;
 
 procedure SplitPipeLine(const Line: String; var F0, F1, F2, F3: String);
@@ -154,7 +169,9 @@ end;
 
 function HasRegisteredBackend(): Boolean;
 begin
-  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\PodMotionRadio');
+  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\PodMotionRadio') or
+    FileExists(ExpandConstant('{autopf}\PodMotion Backend\installing.flag')) or
+    FileExists(ExpandConstant('{autopf}\PodMotion Backend\oem-reboot-required.flag'));
 end;
 
 function SelectedAdapterInstance(): String;
@@ -458,6 +475,7 @@ begin
   MigrateLegacyMode := False;
   RecoverLatchedMode := False;
   BackendFailed := False;
+  OemRestartRequired := False;
   if CompareText(WizardDirValue, ExpandConstant('{autopf}\PodMotion')) <> 0 then
   begin
     Result := 'Install PodMotion in its default Program Files directory.';
@@ -476,26 +494,26 @@ begin
   UpgradeCheck := RunBackendScript(TempScript, 'CheckUpgrade', CheckExtra);
   if UpgradeCheck = 10 then
     UpgradeMode := True
-  else if UpgradeCheck = 16 then
-    RecoverLatchedMode := True
+  else if UpgradeCheck = 11 then
+    Result := CustomMessage('ErrIncompleteState')
+  else if UpgradeCheck = 12 then
+    Result := CustomMessage('ErrAdapterMismatch')
   else if UpgradeCheck = 13 then
     MigrateLegacyMode := True
   else if UpgradeCheck = 14 then
-  begin
-    Result := CustomMessage('ErrWPodsAppRunning');
-    Exit;
-  end
+    Result := CustomMessage('ErrWPodsAppRunning')
+  else if UpgradeCheck = 15 then
+    Result := CustomMessage('ErrWPodsConflict')
+  else if UpgradeCheck = 16 then
+    RecoverLatchedMode := True
   else if UpgradeCheck = 17 then
   begin
     NeedsRestart := True;
     Result := CustomMessage('ErrNeedRebootOem');
-    Exit;
   end
   else if UpgradeCheck <> 0 then
-  begin
-    Result := CustomMessage('ErrIncompleteState');
-    Exit;
-  end;
+    Result := CustomMessage('ErrUpgradeCheck') + ' (' + IntToStr(UpgradeCheck) + ')' + #13#10 + LastScriptError;
+  if Result <> '' then Exit;
 
   if (not UpgradeMode) and (not RecoverLatchedMode) then
   begin
@@ -537,6 +555,7 @@ begin
   begin
     Action := 'Install';
     Options := ' -RecoverLatched -ReplaceWPods';
+    BluetoothStartupPage.SetText(CustomMessage('BluetoothStartupTitle'), CustomMessage('RecoverBackend'));
   end
   else
   begin
@@ -551,7 +570,12 @@ begin
   finally
     BluetoothStartupPage.Hide;
   end;
-  if Status <> 0 then
+  if Status = 3010 then
+  begin
+    OemRestartRequired := True;
+    SuppressibleMsgBox(CustomMessage('ErrNeedRebootOem'), mbInformation, MB_OK, IDOK);
+  end
+  else if Status <> 0 then
   begin
     BackendFailed := True;
     SuppressibleMsgBox(CustomMessage('ErrInstallFailed') + #13#10#13#10 + LastScriptError,
@@ -561,7 +585,7 @@ end;
 
 function NeedRestart(): Boolean;
 begin
-  Result := FileExists(RecoveryFolder() + '\reboot-required.flag') or
+  Result := OemRestartRequired or FileExists(RecoveryFolder() + '\reboot-required.flag') or
             FileExists(RecoveryFolder() + '\oem-reboot-required.flag');
 end;
 
@@ -572,7 +596,12 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and BackendFailed then
+  if (CurPageID = wpFinished) and OemRestartRequired then
+  begin
+    WizardForm.FinishedHeadingLabel.Caption := CustomMessage('OemRestartTitle');
+    WizardForm.FinishedLabel.Caption := CustomMessage('ErrNeedRebootOem');
+  end
+  else if (CurPageID = wpFinished) and BackendFailed then
   begin
     WizardForm.FinishedHeadingLabel.Caption := CustomMessage('ErrInstallFailed');
     WizardForm.FinishedLabel.Caption := CustomMessage('ErrInstallFinish');
@@ -582,24 +611,32 @@ end;
 function GetCustomSetupExitCode(): Integer;
 begin
   Result := 0;
-  if BackendFailed then Result := 20;
+  if OemRestartRequired then Result := 3010
+  else if BackendFailed then Result := 20;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Root: String;
+  Status: Integer;
 begin
-  if CurUninstallStep = usAppMutexCheck then
-    CloseRunningClient()
-  else if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then
   begin
     { Inno has confirmed removal, and the files needed for recovery are still in place. }
+    CloseRunningClient();
     Root := RecoveryFolder();
     if FileExists(Root + '\installation.json') or
        RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\PodMotionRadio') then
     begin
-      if RunBackendScript(Root + '\Setup-PodMotionRadio.ps1', 'Uninstall', '') <> 0 then
-        RaiseException(CustomMessage('ErrUninstallRestore') + #13#10 + LastScriptError);
+      Status := RunBackendScript(Root + '\Setup-PodMotionRadio.ps1', 'Uninstall', '');
+      if Status <> 0 then
+      begin
+        if Status = 3010 then
+          SuppressibleMsgBox(CustomMessage('ErrUninstallReboot'), mbInformation, MB_OK, IDOK)
+        else
+          SuppressibleMsgBox(CustomMessage('ErrUninstallRestore') + #13#10 + LastScriptError, mbCriticalError, MB_OK, IDOK);
+        Abort;
+      end;
     end;
   end
   else if CurUninstallStep = usPostUninstall then

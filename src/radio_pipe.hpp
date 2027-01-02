@@ -20,6 +20,7 @@ inline constexpr wchar_t podmotion_radio_service[] = L"PodMotionRadio";
 inline constexpr wchar_t legacy_airpods_dcs_radio_service[] = L"AirPodsDcsRadio";
 
 inline std::wstring active_radio_pipe() {
+#if defined(PODMOTION_TEST_RELAY) && PODMOTION_TEST_RELAY
     wchar_t custom[256]{};
     const DWORD len = GetEnvironmentVariableW(L"PODMOTION_PIPE_NAME", custom, static_cast<DWORD>(std::size(custom)));
     constexpr std::wstring_view prefix = LR"(\\.\pipe\PodMotion.)";
@@ -29,15 +30,18 @@ inline std::wstring active_radio_pipe() {
             return std::wstring(value);
         }
     }
+#endif
     return podmotion_radio_pipe;
 }
 
 inline std::filesystem::path backend_install_directory() {
+#if defined(PODMOTION_TEST_RELAY) && PODMOTION_TEST_RELAY
     wchar_t custom[MAX_PATH]{};
     const DWORD custom_len = GetEnvironmentVariableW(L"PODMOTION_BACKEND_DIR", custom, static_cast<DWORD>(std::size(custom)));
     if (custom_len > 0 && custom_len < std::size(custom)) {
         return std::filesystem::path(std::wstring_view(custom, custom_len));
     }
+#endif
     wchar_t program_files[MAX_PATH]{};
     const DWORD len = GetEnvironmentVariableW(L"ProgramFiles", program_files, static_cast<DWORD>(std::size(program_files)));
     if (len > 0 && len < std::size(program_files)) {

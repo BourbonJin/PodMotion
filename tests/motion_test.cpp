@@ -27,6 +27,68 @@ void check(bool holds, const char* description) {
     }
 }
 
+void check_sampling() {
+    using namespace std::chrono_literals;
+    using Clock = motion::RateVerifier::Clock;
+    const auto start = Clock::time_point{};
+    for (const auto requested : {10'000u, 16'667u}) {
+        motion::RateVerifier rate;
+        rate.request(requested);
+        check(rate.status().requested_interval_us == requested && !rate.status().sent_interval_us,
+              "requested interval is not a successful write");
+        rate.sent(start);
+        const auto generation = rate.status().generation;
+        std::uint32_t ts = 0xfffe0000; // Exercise wrap inside a window.
+        for (int i = 0; i < 30; ++i) rate.observe(42, start + i * 10ms);
+        const auto samples = [&](Clock::time_point since, int count, std::uint32_t ticks) {
+            for (int i = 0; i < count; ++i) {
+                // Two valid IMU subframes arrive together in each AAP packet.
+                rate.observe(ts, since + (i / 2) * 40ms);
+                ts += ticks;
+            }
+        };
+        samples(start + 300ms, 100, 78'265);
+        check(rate.status().observed_interval_us == 20'000 && !rate.retry_due() && !rate.status().still_50hz,
+              "ignore transition and require two complete slow windows");
+        rate.observe(ts, start + 2300ms);
+        check(rate.retry_due() && rate.status().sent_interval_us == requested && !rate.status().retried,
+              "both high targets retry only after two 50 Hz windows");
+        rate.sent(start + 2300ms, true);
+        check(rate.status().generation == generation && rate.status().retried &&
+              !rate.status().observed_interval_us && !rate.retry_due(), "retry restarts observation in the same generation");
+        samples(start + 2600ms, 100, 78'265);
+        check(!rate.status().still_50hz, "do not warn until retry has two fresh observation windows");
+        samples(start + 4600ms, 151, 78'265);
+        check(rate.status().still_50hz && !rate.retry_due() && rate.status().requested_interval_us == requested &&
+              rate.status().sent_interval_us == requested, "session warning cannot overwrite the request or trigger a retry loop");
+        samples(start + 7640ms, 60, requested == 10'000 ? 39'133 : 65'222);
+        check(!rate.status().still_50hz && !rate.retry_due(), "late adoption clears warning using hardware cadence");
+        rate.sent(start + 9s);
+        check(rate.status().generation == generation + 1 && !rate.status().retried && !rate.status().observed_interval_us,
+              "source migration clears evidence and grants a new generation");
+    }
+    motion::RateVerifier rate;
+    rate.request(10'000);
+    rate.sent(start);
+    for (int i = 0; i <= 50; ++i) rate.observe(0, start + 300ms + i * 20ms);
+    for (int i = 0; i <= 50; ++i) rate.observe(0, start + 2s + i * 20ms);
+    check(!rate.retry_due() && rate.status().observed_interval_us == 20'000, "a long gap breaks consecutive windows");
+    for (int i = 1; i <= 50; ++i) rate.observe(0, start + 3s + i * 20ms);
+    check(rate.retry_due(), "all-zero timestamps fall back to decoded frame counts");
+    rate.request(20'000);
+    check(rate.status().sent_interval_us == 10'000, "a pending write keeps the prior sent interval");
+    rate.sent(start + 4s);
+    for (int i = 0; i <= 150; ++i) rate.observe(0, start + 4300ms + i * 20ms);
+    check(!rate.retry_due() && !rate.status().still_50hz, "50 Hz selection cancels any prior retry");
+    rate.request(16'667);
+    rate.sent(start + 8s);
+    for (int i = 0; i <= 180; ++i) rate.observe(65'222u * i, start + 8300ms + i * 16667us);
+    check(!rate.retry_due() && rate.status().observed_interval_us == 16'667, "60 Hz quantization is not a 50 Hz refusal");
+    check(std::wstring_view(client_i18n::strings(false).sampling_still_50hz).find(L"约 50 Hz") != std::wstring_view::npos &&
+          std::wstring_view(client_i18n::strings(true).sampling_still_50hz).find(L"about 50 Hz") != std::wstring_view::npos,
+          "both locales explain measured fallback");
+}
+
 std::vector<std::uint8_t> packet(std::uint8_t service, int x_q15, int y_q15 = 0) {
     std::vector<std::uint8_t> data(std::begin(motion::sensor_header), std::end(motion::sensor_header));
     // One SensorDataWX field 7 containing a service number and a 58-byte report.
@@ -46,6 +108,7 @@ std::vector<std::uint8_t> packet(std::uint8_t service, int x_q15, int y_q15 = 0)
 }  // namespace
 
 int main() {
+    check_sampling();
     {
         const auto base = packet(16, 1024);
         const auto expected = motion::decode(base);
@@ -167,6 +230,16 @@ int main() {
         check(motion::separation_deg(positive[axis], head_pose::rotation_from_opentrack(pose, 16)) < 1e-5,
               "relative quaternion preserves each reported rotation axis");
     }
+    for (const double pitch : {-90.1, -90.0, -89.999999, 89.999999, 90.0, 90.1}) {
+        for (const double yaw : {-179.0, 30.0, 160.0}) {
+            for (const double roll : {-135.0, 15.0, 150.0}) {
+                const auto q = head_pose::rotation_from_opentrack({0, 0, 0, yaw, pitch, roll}, 16);
+                const auto pose = head_pose::opentrack(reference, q);
+                check(motion::separation_deg(q, head_pose::rotation_from_opentrack(pose, 16)) < 1e-4,
+                      "both pitch poles and their neighborhoods preserve 3D orientation");
+            }
+        }
+    }
     const std::array<double, 6> reported_pose{0, 0, 0, -178.0, 27.5, -21.0};
     const auto relative = head_pose::rotation_from_opentrack(reported_pose, 14);
     const auto from_relative = head_pose::opentrack(reference, relative);
@@ -182,15 +255,15 @@ int main() {
         const auto time = head_pose::PoseContinuity::Clock::time_point{};
         check(continuity.accept(neutral, time), "the first pose passes immediately");
         check(!continuity.accept(positive[0], time + 20ms) &&
-              continuity.accept(neutral, time + 40ms), "a single outlier is discarded");
+              continuity.accept(neutral, time + 40ms) && !continuity.reference_changed(), "a single outlier is discarded");
         for (auto step = 60ms; step <= 160ms; step += 20ms)
             check(!continuity.accept(positive[0], time + step), "a short burst of large jumps is discarded");
         check(continuity.accept(neutral, time + 180ms), "return from a burst keeps the last good pose");
         check(!continuity.accept(positive[0], time + 1s) &&
               !continuity.accept(positive[0], time + 1080ms) &&
-              continuity.accept(positive[0], time + 1160ms),
+              continuity.accept(positive[0], time + 1160ms) && continuity.reference_changed(),
               "a sustained new pose resumes after confirming continuity");
-        check(continuity.accept(positive[0], time + 3s), "an unchanged pose resumes on the first frame after a gap");
+        check(continuity.accept(positive[0], time + 3s) && !continuity.reference_changed(), "an unchanged pose resumes on the first frame after a gap");
 
         head_pose::NeutralHold hold;
         for (auto step = 0ms; step < 900ms; step += 100ms)
@@ -321,6 +394,17 @@ int main() {
     {
         using namespace std::chrono_literals;
         pitch_calibration::QuickTracker qt;
+        const auto held = [&](double degrees) {
+            return std::vector<motion::Rotation>(40, rotate_about(nod_direction, degrees));
+        };
+        check(std::holds_alternative<pitch_calibration::Fit>(pitch_calibration::fit_quick(held(0), held(39), held(-39))),
+              "39 degree nods remain valid");
+        for (const auto angle : {41.0, 48.0}) {
+            for (const bool upward : {false, true})
+                check(std::get<pitch_calibration::Failure>(pitch_calibration::fit_quick(
+                          held(0), held(upward ? angle : 20), held(upward ? -20 : -angle))) ==
+                          pitch_calibration::Failure::excessive_nod, "large nods have a specific diagnostic on either side");
+        }
         auto t = pitch_calibration::QuickTracker::Clock::now();
         qt.start(t);
         const auto step0_expected_deadline = t + pitch_calibration::QuickTracker::step_timeout;
@@ -455,6 +539,41 @@ int main() {
     check(probe.poll_fallback(t0 + std::chrono::seconds(16)) == motion::ServiceProbe::FallbackAction::exhausted,
           "report exhaustion after all four candidate services time out");
 
+    {
+        using namespace std::chrono_literals;
+        motion::ServiceProbe switcher(16, t0);
+        check(switcher.accept_frame(16, t0), "lock WX before a handover");
+        for (auto elapsed = 100ms; elapsed <= 1500ms; elapsed += 100ms)
+            check(!switcher.accept_frame(15, t0 + elapsed), "keep old service through the entire silence threshold");
+        check(switcher.accept_frame(16, t0 + 1510ms) && !switcher.accept_frame(15, t0 + 1520ms),
+              "a returning original source cancels the pending handover");
+        check(!switcher.accept_frame(15, t0 + 3100ms) && !switcher.accept_frame(31, t0 + 3200ms) &&
+              !switcher.accept_frame(15, t0 + 3300ms) && switcher.accept_frame(15, t0 + 3400ms) &&
+              switcher.current() == 15, "a lone late alternate cannot take over but sustained valid WX frames can");
+
+        motion::SensorControl control(16);
+        std::vector<std::vector<std::uint8_t>> writes;
+        const auto send = [&](motion::Bytes packet) { writes.emplace_back(packet.begin(), packet.end()); };
+        const motion::RemoteHidTarget hid{9,2};
+        control.select({motion::remotehid_service_marker, hid}, 10'000, send);
+        check(writes.size() == 2 && writes[0] == motion::service_request(16, 0, 1) &&
+              writes[1] == motion::remotehid_set_report(9, 2, 10'000, 1), "stop WX before a RemoteHID probe");
+        control.select(switcher.source(), 10'000, send);
+        check(writes.size() == 4 && writes[2] == motion::remotehid_set_report(9, 2, 0, 2) &&
+              writes[3] == motion::service_request(15, 10'000, 2) &&
+              control.request(16'667) == motion::service_request(15, 16'667, 3),
+              "a late WX lock redirects both stop and frequency commands to the actual source");
+        for (auto elapsed = 3500ms; elapsed <= 4900ms; elapsed += 100ms)
+            check(!switcher.accept_frame(128, t0 + elapsed, hid), "HID must also wait for WX silence");
+        check(switcher.accept_frame(128, t0 + 5s, hid), "migrate from WX to the observed HID device and side");
+        control.select(switcher.source(), 16'667, send);
+        control.select(switcher.source(), 16'667, send);
+        check(writes.size() == 6 && writes[4] == motion::service_request(15, 0, 4) &&
+              writes[5] == motion::remotehid_set_report(9, 2, 16'667, 3) &&
+              control.request(10'000) == motion::remotehid_set_report(9, 2, 10'000, 4) &&
+              control.request(0) == motion::remotehid_set_report(9, 2, 0, 5),
+              "a selected HID source is idempotent and receives all later rate and stop reports");
+    }
     motion::ServiceProbe airpods5_probe(15, t0);
     check(airpods5_probe.current() == 15 && airpods5_probe.accept_frame(15) && airpods5_probe.locked(),
           "cached AirPods 5 service 15 is tried first and locks cleanly");
@@ -710,6 +829,27 @@ int main() {
         // Zero-gyro 3-vector motion bypass across equator (25 deg/s = 0.5 deg/frame in x/y plane at w~0)
         head_pose::EquatorStabilizer no_gyro_eq;
         const motion::Rotation eq1{16, 1.0, 0.0, 0.0, 0.0};
+        for (const double hz : {50.0, 60.0, 100.0}) {
+            const double dt = 1.0 / hz;
+            const motion::Rotation step{16, std::sqrt(1.0 - 0.01 * 0.01), 0, 0, 0.01};
+            head_pose::EquatorStabilizer filter;
+            filter.apply(eq1);
+            int frames = 0;
+            double w = 0;
+            while (w < 0.009 && frames < 100) {
+                w = filter.apply(step, 0.0, dt).w;
+                ++frames;
+                check(std::abs(w - 0.01 * (1 - std::pow(0.9, frames * dt / 0.02))) < 1e-12,
+                      "equator step follows the same exponential at each sample rate");
+            }
+            check(std::abs(frames * dt - 0.44) <= dt, "90 percent response stays within one frame of 440 ms");
+            filter.reset();
+            filter.apply(eq1);
+            const double angle = 25 * dt * std::numbers::pi / 360;
+            const motion::Rotation turn{16, step.x * std::cos(angle), step.x * std::sin(angle), 0, step.w};
+            check(filter.apply(turn, std::nullopt, dt).w == turn.w,
+                  "25 deg/s turn bypasses damping without gyro at all three rates");
+        }
         const double dtheta = 0.5 * std::numbers::pi / 180.0;
         const motion::Rotation eq2{16, std::cos(dtheta), std::sin(dtheta), 0.0, 0.005};
         (void)no_gyro_eq.apply(eq1, 0.0);
@@ -764,6 +904,68 @@ int main() {
         }
         check(std::abs(post_turn_out) <= 0.38,
               "post-turn +1.8 deg 6-axis residual self-heals to zero despite continuous +-0.30 deg human breathing");
+
+        // 14) Zero-drift headset anti-poisoning regression (fixes v0.3.8 4.0s Hann breathing leakage & slouch bias):
+        //   a) 0.25 Hz resting human breathing (+-0.30 deg, which leaked +-0.274 deg/s in 4s Hann) keeps bias at 0.0;
+        //   b) Localized 4s slow head slouches (+0.08 / +0.15 deg/s) during a 12s hold keep bias at exact 0.0;
+        //   c) Once locked to +0.10 deg/s, a single 12s outlier window (+0.22 deg/s) cannot corrupt the estimate;
+        //   d) When hardware drift later settles back to 0.00 deg/s, a 12s zero-drift window snaps bias back to 0.0.
+        for (const double breath_hz : {0.20, 0.25, 0.30, 0.40}) {
+            head_pose::YawDriftCompensator breath_zero_comp;
+            auto t_bz = start;
+            std::uint32_t bz_ts = 3'000'000u;
+            for (int i = 0; i <= 1400; ++i) {  // 28 s (> 2 full 12s windows)
+                const double t = i * 0.02;
+                const double by = 0.30 * std::sin(2.0 * std::numbers::pi * breath_hz * t);
+                const double bp = 0.25 * std::cos(2.0 * std::numbers::pi * breath_hz * t);
+                (void)breath_zero_comp.apply(rotate_about({0, 0, -1}, by), by, bp, 0.0, t_bz, 2.5, bz_ts);
+                t_bz += std::chrono::milliseconds(20);
+                bz_ts += 78'265u;
+            }
+            check(!breath_zero_comp.has_estimate() && breath_zero_comp.bias_rate_deg_s() == 0.0,
+                  "12s Hann-WLS keeps zero-drift headset at exact 0.0 across 0.20-0.40 Hz human breathing");
+        }
+
+        // Localized 4s posture slouches (+0.08 and +0.15 deg/s) in the middle or start of a 12s hold stay at 0.0.
+        for (const double slouch_start : {0.6, 4.6}) {
+            head_pose::YawDriftCompensator slouch_comp;
+            auto t_sl = start;
+            std::uint32_t sl_ts = 2'000'000u;
+            for (int i = 0; i <= 700; ++i) {  // 14 s
+                const double t = i * 0.02;
+                const double raw_y = t < slouch_start ? 0.0
+                                   : t < slouch_start + 4.0 ? 0.08 * (t - slouch_start)
+                                   : 0.08 * 4.0;
+                (void)slouch_comp.apply(rotate_about({0, 0, -1}, raw_y), raw_y, 0.0, 0.0, t_sl, 1.5, sl_ts);
+                t_sl += std::chrono::milliseconds(20);
+                sl_ts += 78'265u;
+            }
+            check(!slouch_comp.has_estimate() && slouch_comp.bias_rate_deg_s() == 0.0,
+                  "localized 4s posture slouch never poisons a zero-drift headset with synthetic drift");
+        }
+
+        // Locked +0.10 deg/s resists a single 12s outlier window (+0.22 deg/s) and later heals back to 0.0.
+        const double locked_before = human_comp.bias_rate_deg_s();
+        auto t_heal = t_hum + std::chrono::milliseconds(32000);
+        double yaw_base = 1.8 + thermal_bias * 32.0;
+        human_comp.on_recenter();
+        for (int i = 1; i <= 650; ++i) {  // 13.0 s: one 12s outlier window at +0.22 deg/s
+            const double raw_y = yaw_base + 0.22 * (i * 0.02);
+            (void)human_comp.apply(rotate_about({0, 0, -1}, raw_y), raw_y, 0.0, 0.0, t_heal, 1.5, hw_ts);
+            t_heal += std::chrono::milliseconds(20);
+            hw_ts += 78'265u;
+        }
+        check(std::abs(human_comp.bias_rate_deg_s() - locked_before) < 1e-9,
+              "single 12s outlier window cannot corrupt an already-locked gyro bias estimate");
+        yaw_base += 0.22 * 13.0;
+        human_comp.on_recenter();
+        for (int i = 1; i <= 650; ++i) {  // 13.0 s completely zero hardware drift -> 12s zero window snaps back to 0.0
+            (void)human_comp.apply(rotate_about({0, 0, -1}, yaw_base), yaw_base, 0.0, 0.0, t_heal, 1.0, hw_ts);
+            t_heal += std::chrono::milliseconds(20);
+            hw_ts += 78'265u;
+        }
+        check(!human_comp.has_estimate() && human_comp.bias_rate_deg_s() == 0.0,
+              "verified 12s zero-drift window snaps a previously learned bias cleanly back to 0.0");
     }
 
     check(client_config::sample_rate_interval_us(client_config::SampleRateTier::hz_50) == 20'000u &&
@@ -852,6 +1054,7 @@ int main() {
         diag_in.fps = 66.8;
         diag_in.longest_gap_ms = 29;
         diag_in.target_rate_hz = 60;
+        diag_in.sampling = {16'667, 16'667, 20'000, 3, true, true};
         diag_in.udp_error = 10013;
         diag_in.udp = {telemetry::OutputMode::dual_stream, 4242, 4243};
         std::istringstream service_log(
@@ -875,7 +1078,8 @@ int main() {
               diag_text.find(L"phase=rolled_back, stage=oem-restored, rollback=latched") != std::wstring::npos &&
               diag_text.find(L"target=60 Hz") != std::wstring::npos &&
               diag_text.find(L"[sendto_err=10013]") != std::wstring::npos &&
-              diag_text.find(L"PodMotion v0.3.8") != std::wstring::npos,
+              diag_text.find(L"requested_interval_us=16667 sent_interval_us=16667 observed_interval_us=20000 generation=3 retries=1") != std::wstring::npos &&
+              diag_text.find(L"PodMotion v0.3.9") != std::wstring::npos,
               "diagnostic summary is pure English ASCII, strips PII, and exposes target rate and UDP error");
         check(diag_text.find(L"ServiceLogTail:") != std::wstring::npos &&
               diag_text.find(L"usb=8087:0026 status=0x180200A prob=10") != std::wstring::npos &&
@@ -924,6 +1128,22 @@ int main() {
               "copied diagnostics include the descriptor, all 16 startup transfers, and the PnP failure from one attempt");
 
         // Backend runtime status contract (PM-002, PM-005, PM-007)
+        backend_status::RadioReadiness health(0);
+        check(!health.stable(true, 0) && !health.stable(true, 2499) && health.stable(true, 3000),
+              "initial enumeration needs 2.5 continuous healthy seconds");
+        health.published_ready = true;
+        check(!health.stable(false, 8000) && health.ready && !health.published_ready,
+              "transient failure withdraws ready without losing session history");
+        check(!health.stable(true, 8250) && health.stable(true, 10750) && !health.published_ready,
+              "recovery requires a new ready publication");
+        check(health.stable(true, 11000) && !health.published_ready,
+              "failed snapshot replacement can be retried");
+        health.published_ready = true;
+        for (unsigned ms = 12000; ms <= 26000; ms += 1000)
+            check(!health.stable(ms % 2000 != 0, ms), "flapping radio never qualifies as stable");
+        check(!health.timed_out(26999) && health.timed_out(27000),
+              "full 15 seconds from the first bad poll, without extension from isolated good polls");
+
         const backend_status::RuntimeSnapshot snap_in{
             4321, 7, 45120, backend_status::Phase::ready, 1, 0, "bluetooth-ready"
         };
@@ -1084,6 +1304,10 @@ int main() {
 
     // Update check version parsing, GitHub Release JSON extraction, and pinned URL construction
     {
+        static_assert(std::wstring_view(app_meta::version_string) == L"0.3.9");
+        static_assert(update_check::is_newer_version("0.3.8", "v0.3.9"));
+        static_assert(!update_check::is_newer_version("0.3.9", "v0.3.9"));
+        static_assert(!update_check::is_newer_version("0.3.9", "v0.3.8"));
         static_assert(update_check::parse_semver("v0.3.5") == update_check::SemVer{0, 3, 5});
         static_assert(update_check::parse_semver("0.3.4") == update_check::SemVer{0, 3, 4});
         static_assert(update_check::parse_semver("v1.2.3-rc1") == update_check::SemVer{1, 2, 3});
@@ -1157,7 +1381,7 @@ int main() {
         const std::size_t ir_body_len = 4 + ir_sub_len;
         ir.push_back(static_cast<std::uint8_t>(ir_body_len & 0xff));
         ir.push_back(static_cast<std::uint8_t>((ir_body_len >> 8) & 0xff));
-        ir.insert(ir.end(), {0x00, 0x05, 0x00, 0x00});
+        ir.insert(ir.end(), {0x00, 0x05, 0x00, 0x02});
         const std::uint32_t ir_h = 7u | (static_cast<std::uint32_t>(ir_sub_len) << 7) | (2u << 17) | (1u << 20);
         ir.push_back(static_cast<std::uint8_t>(ir_h & 0xff));
         ir.push_back(static_cast<std::uint8_t>((ir_h >> 8) & 0xff));
@@ -1174,6 +1398,7 @@ int main() {
         ir.insert(ir.end(), blk.begin(), blk.end());
         const auto rh_frames = motion::decode_imu_frames(ir);
         check(rh_frames.size() == 1 && rh_frames[0].rotation.service == motion::remotehid_service_marker &&
+              rh_frames[0].hid == motion::RemoteHidTarget{7, 2} &&
               std::abs(rh_frames[0].rotation.x - 0.25) < 1e-4 && rh_frames[0].gravity[2] == -1000,
               "decode_imu_frames decodes RemoteHID devmotion6 InputReport with timestamp");
 

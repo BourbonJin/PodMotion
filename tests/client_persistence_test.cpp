@@ -5,6 +5,7 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <barrier>
 #include <cstdlib>
 #include <cwchar>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include "../src/client_storage.hpp"
 #include "../src/opentrack_setup.hpp"
@@ -189,6 +191,31 @@ int main() {
     check(client_storage::load_settings(ini).last_successful_device == kTestAddr &&
           client_storage::load_device_service(ini, kTestAddr) == 14,
           "reloaded settings reflect retried last_successful_device and service");
+
+    // Start both transactions together and check each round before the next
+    // writes. The UI and the tracker update disjoint sections of the same INI.
+    {
+        std::barrier round(2);
+        constexpr unsigned rounds = 100;
+        std::jthread worker([&] {
+            for (unsigned i = 0; i < rounds; ++i) {
+                round.arrive_and_wait();
+                check(client_storage::save_device_service(ini, kTestAddr, i % 2 ? 14 : 15), "save service concurrently");
+                round.arrive_and_wait();
+            }
+        });
+        for (unsigned i = 0; i < rounds; ++i) {
+            const telemetry::UdpConfig cfg{telemetry::OutputMode::dual_stream,
+                static_cast<std::uint16_t>(5000 + i), static_cast<std::uint16_t>(6000 + i)};
+            round.arrive_and_wait();
+            check(client_storage::save_udp_config(ini, cfg), "save ports concurrently");
+            round.arrive_and_wait();
+            check(client_storage::load_settings(ini).udp == cfg &&
+                  client_storage::load_device_service(ini, kTestAddr) == (i % 2 ? 14 : 15),
+                  "both concurrent INI transactions survive each round");
+        }
+        check(count_tmp_files(root) == 0, "concurrent commits leave no temporary files");
+    }
 
     // --- PM-008: OpenTrack non-destructive profile export & registry fallback ---
     const auto docs_dir = root / L"Documents";

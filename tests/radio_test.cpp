@@ -17,6 +17,98 @@ void check(bool passed, const char* message) {
     }
 }
 
+void check_fragmented_signals() {
+    using radio::Buffer;
+    using namespace std::chrono_literals;
+    const Buffer sizing{0x0e,11,1,5,0x10,0,0xfd,3,0,8,0,0,0};
+    const Buffer connected{3,11,0,0x27,0,0xff,0xee,0xdd,0xcc,0xbb,0xaa,1,1};
+    const Buffer lost{5,4,0,0x27,0,0x13};
+    const Buffer reset{3,0x0c,0};
+    const auto start = [&] {
+        radio::HciMux mux;
+        mux.controller_event(sizing);
+        mux.controller_event(connected);
+        check(mux.open(0xaabbccddeeff) == 0 && mux.next_to_controller() ==
+              Buffer{0x27,0,12,0, 8,0,1,0, 2,0xe0,4,0, 1,0x10,0xf0,0xff}, "golden AAP open");
+        return mux;
+    };
+    const Buffer config{0x27,0,16,0, 12,0,1,0, 4,0xe1,8,0, 0xe1,0,0,0,1,2,0x16,0x0a};
+    const Buffer first{0x27,0x20,6,0, 6,0,1,0, 0x0a,9};
+    const Buffer tail{0x27,0x10,4,0, 2,0,2,0};
+    const auto submit = [](radio::HciMux& mux, const Buffer& frame, std::uint32_t capacity) {
+        auto visible = radio::route_controller_transfer(mux, frame, false, capacity);
+        usbip::Urb urb{};
+        urb.command = usbip::command_submit;
+        urb.read = true;
+        urb.length = capacity;
+        (void)usbip::urb_reply(urb, 0, static_cast<std::uint32_t>(visible.size()), visible);
+        return visible;
+    };
+    {
+        auto mux = start();
+        check(submit(mux, first, 64).empty() && submit(mux, tail, 9) ==
+              Buffer{0x27,0x20,5,0, 6,0,1,0,0x0a}, "Windows-only signal waits for completion and uses actual IN capacity");
+        check(mux.drain_bulk(4) == Buffer{} && mux.drain_bulk(6) == Buffer{0x27,0x10,2,0,9,2} &&
+              mux.drain_bulk(20) == Buffer{0x27,0x10,3,0,0,2,0} && !mux.drain_bulk(20) &&
+              !mux.next_to_controller(), "Windows PB and bytes survive changing URB sizes and a short header buffer");
+    }
+    {
+        auto mux = start();
+        check(submit(mux, {0x27,0x20,7,0, 12,0,1,0,3,0xe0,8}, 11).empty() &&
+              submit(mux, {0x27,0x10,9,0, 0,0xe1,0,0xf0,0xff,0,0,0,0}, 13).empty() &&
+              !mux.drain_bulk(64) && mux.next_to_controller() == config && !mux.next_to_controller(),
+              "private-only fragmented Connection Response produces one config and zero Windows bytes");
+    }
+    {
+        auto mux = start();
+        check(submit(mux, {0x27,0x20,8,0, 18,0,1,0, 3,0xe0,8,0}, 12).empty() &&
+              submit(mux, {0x27,0x10,8,0, 0xe1,0,0xf0,0xff,0,0,0,0}, 12).empty() &&
+              !mux.next_to_controller(), "do not commit even a complete private command before the compound SDU ends");
+        check(submit(mux, {0x27,0x10,6,0, 0x0a,9,2,0,2,0}, 10) == first &&
+              mux.drain_bulk(8) == tail && !mux.drain_bulk(64) && mux.next_to_controller() == config &&
+              !mux.next_to_controller(), "three-fragment mixed SDU strips AAP, rewrites length and preserves Windows bytes");
+    }
+    {
+        radio::HciMux mux;
+        mux.controller_event(sizing);
+        mux.controller_event(connected);
+        const Buffer request{0x27,0,7,0, 8,0,1,0,2,1,4};
+        const Buffer cid{0x27,0x10,5,0, 0,1,0,0xf0,0xff};
+        check(mux.windows_acl(request) && mux.open(0xaabbccddeeff) == -11 &&
+              mux.windows_acl(cid) && mux.tracked_windows_cids(0x27) == 1 && mux.open(0xaabbccddeeff) == 0,
+              "do not allocate the private CID in the middle of a Windows connection request");
+        const auto open = mux.next_to_controller();
+        check(open && radio::little16(*open, 14) == 0xffef, "fragmented Windows CID is excluded from private allocation");
+        const auto t = radio::HciMux::Clock::now();
+        check(!mux.controller_acl(first, t) && !mux.controller_acl(tail, t + 2s),
+              "expired signal cannot expose an orphan continuation");
+        check(!mux.controller_acl(Buffer{0x27,0x20,4,0, 0xff,0xff,1,0}) && !mux.controller_acl(tail),
+              "over-budget signal and its tails are dropped");
+        check(!mux.controller_acl(first) && !mux.controller_acl(first) &&
+              mux.controller_acl(tail) == Buffer{0x27,0x20,10,0, 6,0,1,0,0x0a,9,2,0,2,0},
+              "new start replaces an incomplete signal");
+        check(submit(mux, first, 10).empty() && !submit(mux, tail, 8).empty(), "stage pending signal for disconnect");
+        mux.controller_event(lost);
+        check(!mux.drain_bulk(64) && mux.tracked_windows_cids(0x27) == 0, "disconnect forgets queued tails and CIDs");
+        check(mux.windows_acl(request) && submit(mux, first, 10).empty() && !submit(mux, tail, 8).empty(),
+              "stage both directions for Reset");
+        mux.windows_command(reset);
+        check(!mux.drain_bulk(64) && mux.windows_acl(cid) && !mux.tracked_windows_cids(0x27),
+              "Reset discards pending IN and OUT state");
+    }
+    {
+        radio::HciMux mux;
+        auto other = first;
+        other[0] = 0x28;
+        auto both = tail;
+        both.insert(both.end(), {0x28,0x10,4,0,2,0,2,0});
+        check(submit(mux, first, 10).empty() && submit(mux, other, 10).empty() &&
+              submit(mux, both, 16) == Buffer{0x27,0x20,10,0, 6,0,1,0,0x0a,9,2,0,2,0} &&
+              mux.drain_bulk(14) == Buffer{0x28,0x20,10,0, 6,0,1,0,0x0a,9,2,0,2,0} && !mux.drain_bulk(16),
+              "two handles ending in one transfer preserve completion order without exceeding the URB");
+    }
+}
+
 void check_usb_trace() {
     using adapter::Vendor;
     usbip::Urb control{};
@@ -71,6 +163,7 @@ void check_usb_trace() {
 
 int main() {
     check_usb_trace();
+    check_fragmented_signals();
     check(adapter::winusb_interface_ready(false, true, false, 0, L"WinUSB.INF", L"WinUsb"),
           "accept a started physical WinUSB device regardless of property casing");
     check(!adapter::winusb_interface_ready(true, true, false, 0, L"winusb.inf", L"WINUSB"),
@@ -275,6 +368,15 @@ int main() {
               "the Windows HCI Reset clears mux state and forwards the completion event");
     }
 
+    for (std::uint8_t mtu = 0; mtu < 4; ++mtu) {
+        radio::HciMux invalid_mux;
+        auto invalid_size = buffer_size;
+        invalid_size[6] = mtu;
+        invalid_size[7] = 0;
+        const auto visible_size = invalid_mux.controller_event(invalid_size);
+        check(visible_size && radio::little16(*visible_size, 9) == 8 && invalid_mux.open(0xaabbccddeeff) == -11,
+              "invalid ACL MTU reserves no buffers and cannot open AAP");
+    }
     radio::HciMux mux;
     check(mux.open(0xaabbccddeeff) == -11, "wait for the controller buffer inquiry during automatic startup");
     const auto forwarded_size = mux.controller_event(buffer_size);
@@ -321,6 +423,12 @@ int main() {
 
     const auto data = std::array<std::uint8_t, 9>{1,2,3,4,5,6,7,8,9};
     const auto fragments = radio::fragment(handle, radio::l2cap(channel, data), 7);
+    for (const auto& frame : radio::fragment(handle, radio::l2cap(channel, radio::Buffer(radio::preferred_mtu + 1)), 27))
+        check(!mux.controller_acl(frame) && !mux.receive(), "oversize private PDU and its continuations stay hidden");
+    const radio::Buffer maximum(radio::preferred_mtu, 42);
+    for (const auto& frame : radio::fragment(handle, radio::l2cap(channel, maximum), 27))
+        check(!mux.controller_acl(frame), "maximum negotiated private PDU stays hidden");
+    check(mux.receive() == maximum, "new valid first fragment recovers after oversized input");
     check(fragments.size() == 2, "fixture has a fragmented AAP report");
     check(!mux.controller_acl(fragments.front()) && !mux.receive(), "incomplete AAP report remains private");
     check(!mux.controller_acl(fragments.back()) && mux.receive() == radio::Buffer(data.begin(), data.end()),
@@ -424,6 +532,22 @@ int main() {
         check(small_mux.next_to_controller().has_value(), "send small-MTU config response");
         check(!small_mux.controller_event(completion), "complete small-MTU config response credit");
 
+        // A peer configuration flood can consume the Disconnect slot even
+        // though normal data enqueues reserve it.
+        auto full = small_mux;
+        const auto configure_peer = radio::fragment(handle, radio::signal(4, 56, rsp), 27).front();
+        for (int i = 0; i < 48; ++i) full.controller_acl(configure_peer);
+        check(full.ready() && !full.control_fault(), "48 control responses fit exactly");
+        auto failed_close = full;
+        failed_close.close();
+        check(failed_close.control_fault() && !failed_close.ready() && failed_close.open(0xaabbccddeeff) == -5,
+              "Disconnect enqueue failure is observable, not perpetual busy");
+        full.controller_acl(configure_peer);
+        check(full.control_fault() && !full.ready() && !full.transmit(aap::hello) && !full.next_to_controller(),
+              "failed configuration response stops private traffic");
+        full.controller_event(std::array<std::uint8_t, 6>{5,4,0,0x27,0,0x13});
+        check(!full.control_fault() && !full.active(), "physical disconnect clears the failed session");
+
         // 27-byte SensorDataWX request -> 31-byte L2CAP PDU -> 2 ACL fragments (27 + 4) at acl_mtu=27.
         const auto req_payload = motion::service_request(16, 20'000, 1);
         check(small_mux.transmit(req_payload), "enqueue 2-fragment SensorDataWX request on acl_mtu=27");
@@ -463,6 +587,41 @@ int main() {
                   std::equal(big_payload.begin(), big_payload.end(), big_pdu->begin() + 4, big_pdu->end()),
               "3-fragment outbound payload reassembles cleanly across credit pause");
         check(!small_mux.controller_event(two_done), "drain remaining 2 credits");
+
+        for (const std::uint8_t total : {3, 4, 5, 6, 7, 8}) {
+            auto budget = small_buffers;
+            budget[9] = total;
+            const auto visible_budget = small_mux.controller_event(budget);
+            const std::uint16_t expected_host = total >= 8 ? total - 2 : total - 1;
+            check(visible_budget && radio::little16(*visible_budget, 9) == expected_host,
+                  "controllers with fewer than 8 ACL buffers reserve only 1 slot for AAP");
+            const auto host = radio::fragment(handle, radio::l2cap(0x41, big_payload), 27);
+            const auto other = radio::fragment(0x28, radio::l2cap(0x42, data), 27).front();
+            auto mixed_urb = other;
+            mixed_urb.insert(mixed_urb.end(), host.front().begin(), host.front().end());
+            check(small_mux.transmit(big_payload), "private traffic can span a one-credit budget");
+            const auto expected = radio::fragment(handle, radio::l2cap(0xe2, big_payload), 27);
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                check(small_mux.next_to_controller() == expected[i], "private PDU order survives Windows contention");
+                if (i + 1 < expected.size()) {
+                    check(!small_mux.windows_acl(host.front()) && !small_mux.windows_acl(mixed_urb),
+                          "same-handle Windows first fragments defer the whole URB");
+                    check(small_mux.windows_acl(other), "other handles remain independent");
+                    if (total < 8) check(!small_mux.next_to_controller(), "cannot exceed one reserved credit");
+                }
+                check(!small_mux.controller_event(completion), "deferred host frames do not consume credits");
+            }
+            check(small_mux.windows_acl(host.front()) && small_mux.transmit(req_payload),
+                  "Windows can start when the last private continuation is submitted");
+            for (std::size_t i = 1; i < host.size(); ++i)
+                check(!small_mux.next_to_controller() && small_mux.windows_acl(host[i]),
+                      "private first fragments wait for all Windows continuations");
+            check(small_mux.controller_event(combined) == radio::Buffer(combined.begin(), combined.end()),
+                  "all three Windows completions remain visible");
+            for (const auto& part : radio::fragment(handle, radio::l2cap(0xe2, req_payload), 27))
+                check(small_mux.next_to_controller() == part && !small_mux.controller_event(completion),
+                      "private fragments resume after the host finishes");
+        }
 
         // Fill queue to boundary and verify multi-fragment transmit rejects atomically while preserving Disconnect slot.
         int queued = 0;

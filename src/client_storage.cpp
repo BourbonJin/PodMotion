@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cwchar>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,7 @@ constexpr wchar_t personalize_path[] = L"Software\\Microsoft\\Windows\\CurrentVe
 
 std::function<bool(std::size_t)> g_write_fault_hook;
 std::atomic<std::uint64_t> g_temp_seq{0};
+std::mutex ini_transaction_mutex;
 
 bool allow_write_step(std::size_t& step) {
     const std::size_t cur = step++;
@@ -41,6 +43,8 @@ bool atomic_update_ini(const std::filesystem::path& settings_ini,
                        const wchar_t* section_name,
                        std::span<const KeyValue> entries,
                        std::span<const wchar_t* const> remove_keys = {}) {
+    // Serialize the entire read-modify-replace, including profile cache flushes.
+    const std::lock_guard transaction(ini_transaction_mutex);
     std::size_t step = 0;
     if (!allow_write_step(step)) return false;
 
@@ -291,6 +295,7 @@ bool resolve_english_ui(client_config::UiLanguage lang) {
 }
 
 client_config::ClientSettings load_settings(const std::filesystem::path& settings_ini) {
+    const std::lock_guard transaction(ini_transaction_mutex);
     client_config::ClientSettings result;
     result.invert_roll = GetPrivateProfileIntW(L"tracking", L"invert-roll", 1, settings_ini.c_str()) != 0;
     const UINT mode_raw = GetPrivateProfileIntW(L"tracking", L"translation-mode", 0, settings_ini.c_str());
@@ -365,6 +370,7 @@ client_config::ClientSettings load_settings(const std::filesystem::path& setting
 }
 
 std::uint8_t load_device_service(const std::filesystem::path& settings_ini, std::uint64_t address) {
+    const std::lock_guard transaction(ini_transaction_mutex);
     if (!address) return 16;
     const auto key = bluetooth::format_address(address);
     const UINT value = GetPrivateProfileIntW(L"services", key.c_str(), 16, settings_ini.c_str());

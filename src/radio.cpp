@@ -108,7 +108,7 @@ public:
     virtual const usbip::Device& identity() const = 0;
     virtual Result transfer(const usbip::Urb&, Buffer&, std::stop_token) = 0;
     virtual std::uint8_t event_endpoint() const = 0;
-    virtual void attached() {}
+    virtual std::jthread attached(SOCKET) { return {}; }
 };
 
 class Fixture final : public Device {
@@ -247,10 +247,6 @@ public:
             closing_ = true;
             pipe_.reset();
         }
-        if (injected_.joinable()) {
-            injected_.request_stop();
-            injected_.join();
-        }
         if (usb_) {
             for (const UCHAR ep : {event_in_, acl_in_, acl_out_}) {
                 if (ep) WinUsb_AbortPipe(usb_, ep);
@@ -263,8 +259,16 @@ public:
     const usbip::Device& identity() const override { return identity_; }
     std::uint8_t event_endpoint() const override { return static_cast<std::uint8_t>(event_in_ & 0x0f); }
 
-    void attached() override {
-        injected_ = std::jthread([this](std::stop_token stop) { send_injected(stop); });
+    std::jthread attached(SOCKET client) override {
+        return std::jthread([this, client](std::stop_token stop) {
+            try { send_injected(stop); }
+            catch (const std::exception&) { link_.fail_control(); }
+            if (!stop.stop_requested()) {
+                // Outstanding credits remain owned by this physical session.
+                shutdown(client, SD_BOTH);
+                std::cerr << "HCI_AAP control or ACL write failed; restarting relay\n" << std::flush;
+            }
+        });
     }
 
     Result transfer(const usbip::Urb& urb, Buffer& data, std::stop_token stop) override {
@@ -283,12 +287,23 @@ public:
                 }
                 return {0, static_cast<std::uint32_t>(data.size()), {}};
             }
+            if (radio::is_hci_reset(data)) {
+                // Do not clear fragment ownership underneath an in-flight
+                // write or accept a new ACL packet before submitting Reset.
+                const std::lock_guard lock(acl_writes_);
+                if (stop.stop_requested()) return {stopped, 0, {}};
+                link_.windows_command(data);
+                auto result = physical_transfer(urb, data, stop, nullptr, 6000);
+                if (result.status) link_.fail_control();
+                return result;
+            }
             link_.windows_command(data);
         } else if (pipe == acl_out_) {
-            const std::lock_guard lock(acl_writes_);
-            radio::observe_windows_acl_transfer(link_, data);
+            std::unique_lock lock(acl_writes_);
+            if (!link_.acquire_windows_acl(data, lock, stop))
+                return {stop.stop_requested() ? stopped : io_failed, 0, {}};
             auto result = physical_transfer(urb, data, stop);
-            if (result.status) link_.reset();
+            if (result.status) link_.fail_control();
             return result;
         } else if (pipe == event_in_ || pipe == acl_in_) {
             while (!stop.stop_requested()) {
@@ -296,6 +311,8 @@ public:
                     if (auto synth = pop_synthetic_event(urb.length)) {
                         return {0, static_cast<std::uint32_t>(synth->size()), std::move(*synth)};
                     }
+                } else if (auto pending = link_.drain_bulk(urb.length)) {
+                    return {0, static_cast<std::uint32_t>(pending->size()), std::move(*pending)};
                 }
                 data.resize(urb.length);
                 auto result = physical_transfer(urb, data, stop, pipe == event_in_ ? synthetic_ready_ : nullptr);
@@ -313,7 +330,7 @@ public:
                         mediatek_vendor_.store(true, std::memory_order_relaxed);
                     }
                 }
-                auto visible = radio::route_controller_transfer(link_, result.data, pipe == event_in_);
+                auto visible = radio::route_controller_transfer(link_, result.data, pipe == event_in_, urb.length);
                 if (!visible.empty()) return {0, static_cast<std::uint32_t>(visible.size()), std::move(visible)};
             }
             return {stopped, 0, {}};
@@ -321,27 +338,26 @@ public:
         return physical_transfer(urb, data, stop);
     }
 private:
-    void send_injected(std::stop_token stop) noexcept {
-        try {
-            while (!stop.stop_requested()) {
-                const auto revision = link_.revision();
-                {
-                    const std::lock_guard lock(acl_writes_);
-                    while (!stop.stop_requested()) {
-                        auto packet = link_.next_to_controller();
-                        if (!packet) break;
-                        usbip::Urb urb{};
-                        urb.endpoint = acl_out_;
-                        urb.length = static_cast<std::uint32_t>(packet->size());
-                        if (physical_transfer(urb, *packet, stop).status) {
-                            link_.reset();
-                            break;
-                        }
+    void send_injected(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            const auto revision = link_.revision();
+            {
+                const std::lock_guard lock(acl_writes_);
+                while (!stop.stop_requested()) {
+                    auto packet = link_.next_to_controller();
+                    if (!packet) break;
+                    usbip::Urb urb{};
+                    urb.endpoint = acl_out_;
+                    urb.length = static_cast<std::uint32_t>(packet->size());
+                    if (physical_transfer(urb, *packet, stop).status) {
+                        link_.fail_control();
+                        return;
                     }
                 }
-                link_.wait_change(revision, stop);
             }
-        } catch (const std::exception&) { link_.reset(); }
+            if (link_.control_fault()) return;
+            link_.wait_change(revision, stop);
+        }
     }
 
     void reset_controller_state(adapter::Vendor vendor) noexcept {
@@ -398,7 +414,8 @@ private:
         return event;
     }
 
-    Result physical_transfer(const usbip::Urb& urb, Buffer& data, std::stop_token stop, HANDLE extra_wake = nullptr) {
+    Result physical_transfer(const usbip::Urb& urb, Buffer& data, std::stop_token stop, HANDLE extra_wake = nullptr,
+                             DWORD timeout = INFINITE) {
         if (stop.stop_requested()) return {stopped, 0, {}};
         if (urb.endpoint == 0) {
             if (urb.read && urb.setup[0] == 0x80 && urb.setup[1] == USB_REQUEST_GET_DESCRIPTOR && !urb.setup[2]) {
@@ -443,7 +460,8 @@ private:
         if (!thread_events.finished || !thread_events.cancelled) return {io_failed, 0, {}};
         ResetEvent(thread_events.finished);
         ResetEvent(thread_events.cancelled);
-        const std::stop_callback on_stop(stop, [&] { SetEvent(thread_events.cancelled); });
+        // request_stop() can execute the callback on a different thread.
+        const std::stop_callback on_stop(stop, [cancel = thread_events.cancelled] { SetEvent(cancel); });
         OVERLAPPED overlapped{};
         overlapped.hEvent = thread_events.finished;
         ULONG bytes = 0;
@@ -467,10 +485,11 @@ private:
             if (error != ERROR_IO_PENDING) return usb_failure(error);
             HANDLE events[] = {thread_events.finished, thread_events.cancelled, extra_wake};
             const DWORD count = extra_wake ? 3u : 2u;
-            const DWORD waited = WaitForMultipleObjects(count, events, FALSE, INFINITE);
+            const DWORD waited = WaitForMultipleObjects(count, events, FALSE, pipe == acl_out_ ? 6000 : timeout);
             if (waited != WAIT_OBJECT_0) {
                 CancelIoEx(file_, &overlapped);
                 const BOOL finished = GetOverlappedResult(file_, &overlapped, &bytes, TRUE);
+                if (waited == WAIT_TIMEOUT) return {io_failed, 0, {}, ERROR_SEM_TIMEOUT};
                 if (waited == WAIT_OBJECT_0 + 2 && finished && bytes > 0 && bytes <= size && urb.read) {
                     data.resize(bytes);
                     return {0, bytes, std::move(data)};
@@ -479,6 +498,7 @@ private:
             }
             if (!WinUsb_GetOverlappedResult(usb_, &overlapped, &bytes, FALSE)) return usb_failure(GetLastError());
         }
+        if (!urb.read && pipe == acl_out_ && bytes != size) return {io_failed, 0, {}, ERROR_WRITE_FAULT};
         if (bytes > size) return {io_failed, 0, {}};
         if (!urb.read) return {0, bytes, {}};
         data.resize(bytes);
@@ -567,7 +587,6 @@ private:
     std::mutex pipe_mutex_;
     bool closing_ = false;
     std::unique_ptr<radio::AapPipe> pipe_;
-    std::jthread injected_;
 };
 
 // At most one outstanding physical operation per endpoint lane. Control,
@@ -585,7 +604,7 @@ public:
             closed_ = true;
             for (const auto& [sequence, job] : pending_) job->stop.request_stop();
         }
-        changed_.notify_all();
+        for (auto& cv : lane_changed_) cv.notify_all();
         for (auto& worker : workers_) {
             if (worker.joinable()) worker.join();
         }
@@ -618,18 +637,23 @@ public:
                 reported_first_transfer = true;
             }
             if (urb->command == usbip::command_unlink) {
-                const std::lock_guard lock(mutex_);
-                const auto job = pending_.find(urb->unlink_sequence);
-                if (trace_) {
-                    std::cerr << "CMD_UNLINK seq=" << urb->sequence << " target=" << urb->unlink_sequence
-                              << " ep=" << urb->endpoint << " found=" << (job != pending_.end()) << '\n' << std::flush;
+                Buffer reply;
+                const std::lock_guard write_lock(write_mutex_);
+                {
+                    const std::lock_guard lock(mutex_);
+                    const auto job = pending_.find(urb->unlink_sequence);
+                    if (trace_) {
+                        std::cerr << "CMD_UNLINK seq=" << urb->sequence << " target=" << urb->unlink_sequence
+                                  << " ep=" << urb->endpoint << " found=" << (job != pending_.end()) << '\n' << std::flush;
+                    }
+                    if (job == pending_.end()) reply = usbip::urb_reply(*urb, 0);
+                    else {
+                        job->second->stop.request_stop();
+                        pending_.erase(job);
+                        reply = usbip::urb_reply(*urb, stopped);
+                    }
                 }
-                if (job == pending_.end()) write_all(socket_, usbip::urb_reply(*urb, 0));
-                else {
-                    job->second->stop.request_stop();
-                    pending_.erase(job);
-                    write_all(socket_, usbip::urb_reply(*urb, stopped));
-                }
+                write_all(socket_, reply);
                 continue;
             }
             Buffer data(urb->length);
@@ -637,27 +661,36 @@ public:
             if (urb->iso_packets) {
                 Buffer descriptors(urb->iso_packets * usbip::iso_descriptor_size);
                 if (!read_all(socket_, descriptors)) return;
-                const std::lock_guard lock(mutex_);
-                write_all(socket_, usbip::failed_iso_reply(*urb, unsupported, descriptors));
+                const auto reply = usbip::failed_iso_reply(*urb, unsupported, descriptors);
+                const std::lock_guard write_lock(write_mutex_);
+                write_all(socket_, reply);
                 continue;
             }
             const auto lane = urb->endpoint == 0 ? 0u : !urb->read ? 3u : urb->endpoint == device_.event_endpoint() ? 1u : 2u;
+            bool full = false;
             {
                 const std::lock_guard lock(mutex_);
                 if (closed_ || pending_.contains(urb->sequence)) return;
-                if (pending_.size() >= 64 || lanes_[lane].size() >= 64) {
-                    write_all(socket_, usbip::urb_reply(*urb, busy));
-                    continue;
+                if (pending_.size() >= max_queued_urbs || lanes_[lane].size() >= max_queued_urbs) {
+                    full = true;
+                } else {
+                    auto job = std::make_shared<Job>(*urb, std::move(data));
+                    pending_.emplace(urb->sequence, job);
+                    lanes_[lane].push_back(std::move(job));
                 }
-                auto job = std::make_shared<Job>(*urb, std::move(data));
-                pending_.emplace(urb->sequence, job);
-                lanes_[lane].push_back(std::move(job));
             }
-            changed_.notify_all();
+            if (full) {
+                const auto reply = usbip::urb_reply(*urb, busy);
+                const std::lock_guard write_lock(write_mutex_);
+                write_all(socket_, reply);
+                continue;
+            }
+            lane_changed_[lane].notify_one();
         }
     }
 private:
     static constexpr std::size_t startup_trace_capacity = 16;
+    static constexpr std::size_t max_queued_urbs = 256;
     static constexpr unsigned startup_data_transfers = 32;
 
     struct Job {
@@ -670,13 +703,51 @@ private:
         return successful_data_transfers_ < startup_data_transfers || GetTickCount64() - started_at_ < 45'000;
     }
 
+    void record_transfer_diagnostics(const Job& job, const Result& result) {
+        const auto& urb = job.urb;
+        const bool startup = in_startup();
+        const bool trace_control = trace_ && urb.endpoint == 0;
+        if (startup || trace_control) {
+            const auto endpoint = static_cast<std::uint8_t>(urb.endpoint | (urb.read ? 0x80 : 0));
+            const auto event = urb.read && urb.endpoint == device_.event_endpoint() ? Bytes(result.data) : Bytes{};
+            auto line = urb.endpoint == 0
+                ? radio::format_control_trace(urb, result.bytes, result.status, result.win32_error,
+                                              urb.read ? Bytes{} : Bytes(job.data))
+                : radio::format_pipe_trace(endpoint, result.bytes, result.status, result.win32_error, event, vendor_);
+            if (trace_control) std::cerr << line << '\n' << std::flush;
+            if (startup) {
+                if (startup_trace_.size() == startup_trace_capacity) startup_trace_.pop_front();
+                startup_trace_.push_back(std::move(line));
+            }
+        }
+        if (result.status != 0 && result.status != stopped && error_logs_ < 20) {
+            ++error_logs_;
+            const auto& setup = urb.setup;
+            std::ostringstream line;
+            line << "URB ep=" << urb.endpoint << (urb.read ? " IN" : " OUT") << " seq=" << urb.sequence;
+            if (urb.endpoint == 0) {
+                line << " setup=" << std::hex << std::setfill('0') << std::setw(2) << unsigned(setup[0])
+                     << '/' << std::setw(2) << unsigned(setup[1])
+                     << " val=0x" << usbip::little16(setup, 2) << " idx=0x" << usbip::little16(setup, 4);
+                if (!urb.read && setup[0] == 0x20 && setup[1] == 0x00 && job.data.size() >= 2) {
+                    line << " op=0x" << std::setw(4) << usbip::little16(job.data, 0);
+                }
+                line << std::dec;
+            }
+            line << " req=" << urb.length << " actual=" << result.bytes << " status=" << result.status
+                 << " win32=" << result.win32_error << '\n';
+            std::cerr << line.str() << std::flush;
+        }
+    }
+
     void drain(std::size_t lane) {
         auto& queue = lanes_[lane];
+        auto& cv = lane_changed_[lane];
         for (;;) {
             std::shared_ptr<Job> job;
             {
                 std::unique_lock lock(mutex_);
-                changed_.wait(lock, [&] { return closed_ || !queue.empty(); });
+                cv.wait(lock, [&] { return closed_ || !queue.empty(); });
                 if (closed_) return;
                 job = std::move(queue.front());
                 queue.pop_front();
@@ -685,52 +756,28 @@ private:
             Result result;
             try { result = device_.transfer(job->urb, job->data, job->stop.get_token()); }
             catch (const std::exception&) { result = {io_failed, 0, {}}; }
-            const std::lock_guard lock(mutex_);
-            const auto& urb = job->urb;
-            const bool startup = in_startup();
-            const bool trace_control = trace_ && urb.endpoint == 0;
-            if (startup || trace_control) {
-                const auto endpoint = static_cast<std::uint8_t>(urb.endpoint | (urb.read ? 0x80 : 0));
-                const auto event = urb.read && urb.endpoint == device_.event_endpoint() ? Bytes(result.data) : Bytes{};
-                auto line = urb.endpoint == 0
-                    ? radio::format_control_trace(urb, result.bytes, result.status, result.win32_error,
-                                                  urb.read ? Bytes{} : Bytes(job->data))
-                    : radio::format_pipe_trace(endpoint, result.bytes, result.status, result.win32_error, event, vendor_);
-                if (trace_control) std::cerr << line << '\n' << std::flush;
-                if (startup) {
-                    if (startup_trace_.size() == startup_trace_capacity) startup_trace_.pop_front();
-                    startup_trace_.push_back(std::move(line));
-                }
-            }
             if (result.status == device_gone) {
+                {
+                    const std::lock_guard lock(mutex_);
+                    record_transfer_diagnostics(*job, result);
+                }
                 shutdown(socket_, SD_BOTH);
                 return;
             }
-            if (result.status != 0 && result.status != stopped && error_logs_ < 20) {
-                ++error_logs_;
-                const auto& setup = urb.setup;
-                std::ostringstream line;
-                line << "URB ep=" << urb.endpoint << (urb.read ? " IN" : " OUT") << " seq=" << urb.sequence;
-                if (urb.endpoint == 0) {
-                    line << " setup=" << std::hex << std::setfill('0') << std::setw(2) << unsigned(setup[0])
-                         << '/' << std::setw(2) << unsigned(setup[1])
-                         << " val=0x" << usbip::little16(setup, 2) << " idx=0x" << usbip::little16(setup, 4);
-                    if (!urb.read && setup[0] == 0x20 && setup[1] == 0x00 && job->data.size() >= 2) {
-                        line << " op=0x" << std::setw(4) << usbip::little16(job->data, 0);
-                    }
-                    line << std::dec;
-                }
-                line << " req=" << urb.length << " actual=" << result.bytes << " status=" << result.status
-                     << " win32=" << result.win32_error << '\n';
-                std::cerr << line.str() << std::flush;
-            }
-            const auto current = pending_.find(urb.sequence);
-            if (closed_ || current == pending_.end() || current->second != job) continue;
-            pending_.erase(current);
-            try {
-                write_all(socket_, usbip::urb_reply(urb, result.status, result.bytes, result.data));
+            const auto& urb = job->urb;
+            const auto reply = usbip::urb_reply(urb, result.status, result.bytes, result.data);
+            const std::lock_guard write_lock(write_mutex_);
+            {
+                const std::lock_guard lock(mutex_);
+                record_transfer_diagnostics(*job, result);
+                const auto current = pending_.find(urb.sequence);
+                if (closed_ || current == pending_.end() || current->second != job) continue;
+                pending_.erase(current);
                 if (urb.endpoint != 0 && result.status == 0 && successful_data_transfers_ < startup_data_transfers)
                     ++successful_data_transfers_;
+            }
+            try {
+                write_all(socket_, reply);
             }
             catch (const std::exception&) { shutdown(socket_, SD_BOTH); return; }
         }
@@ -741,8 +788,9 @@ private:
     const bool trace_;
     const adapter::Vendor vendor_;
     const ULONGLONG started_at_ = GetTickCount64();
+    std::mutex write_mutex_;
     std::mutex mutex_;
-    std::condition_variable changed_;
+    std::array<std::condition_variable, 4> lane_changed_;
     bool closed_ = false;
     unsigned successful_data_transfers_ = 0, error_logs_ = 0;
     std::unordered_map<std::uint32_t, std::shared_ptr<Job>> pending_;
@@ -826,8 +874,12 @@ void serve(Device& device, unsigned short port, bool require_kernel = false) {
             const BOOL no_delay = TRUE;
             if (setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&no_delay), sizeof(no_delay)))
                 std::cerr << "TCP_NODELAY unavailable: " << WSAGetLastError() << '\n' << std::flush;
+            const int socket_buffer = 262144;
+            (void)setsockopt(client.get(), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&socket_buffer), sizeof(socket_buffer));
+            (void)setsockopt(client.get(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&socket_buffer), sizeof(socket_buffer));
             listener.close();
-            device.attached();
+            // Join the injector before releasing the socket it can shut down.
+            const auto injector = device.attached(client.get());
             try {
                 write_all(client.get(), usbip::device_reply(*request, &device.identity()));
                 std::cerr << "USB/IP import response sent at boot uptime " << GetTickCount64() << " ms\n" << std::flush;
@@ -880,6 +932,8 @@ int wmain(int argc, wchar_t** argv) {
             serve(fixture, port, mode == L"kernel-fixture");
         } else {
             if (is_wpods_running()) throw std::runtime_error("WPods was detected running; both services cannot use the same Bluetooth adapter simultaneously.");
+            // Match Windows UMDF / audio transport priority so CPU-saturated games cannot starve A2DP + HCI completions.
+            (void)SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             WinUsbRadio device(argv[mode == L"relay" ? 3 : 2]);
             serve(device, port, true);
         }

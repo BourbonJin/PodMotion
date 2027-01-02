@@ -80,8 +80,8 @@ int wmain() {
     }
 
     const wchar_t* confirm_msg = zh
-        ? L"是否立即停止蓝牙传感器后台服务，并将蓝牙适配器恢复为系统原厂驱动？"
-        : L"Stop the PodMotion backend and restore the original OEM Bluetooth driver?";
+        ? L"是否立即停止蓝牙传感器后台服务，并将蓝牙适配器恢复为系统原厂驱动？\n\n按 Alt+Y 确认，或按左方向键后按回车。"
+        : L"Stop the PodMotion backend and restore the original OEM Bluetooth driver?\n\nPress Alt+Y or Left Arrow then Enter to confirm.";
     if (MessageBoxW(nullptr, confirm_msg, title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
         return ERROR_CANCELLED;
 
@@ -101,6 +101,13 @@ int wmain() {
         CloseHandle(process.hProcess);
     }
     SetCursor(prev_cursor);
+
+    if (result == ERROR_SUCCESS_REBOOT_REQUIRED) {
+        MessageBoxW(nullptr, zh ? L"请重启 Windows，再运行一次恢复工具以核验原厂蓝牙。驱动备份已保留。"
+                                : L"Restart Windows, then run recovery again to verify Bluetooth. Driver backups are retained.",
+                    title, MB_ICONWARNING);
+        return static_cast<int>(result);
+    }
 
     const wchar_t* ok_msg = zh
         ? L"原厂蓝牙驱动已成功恢复！请稍候数秒等待 Windows 重新连接蓝牙设备。"

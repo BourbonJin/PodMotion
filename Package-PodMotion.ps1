@@ -85,6 +85,7 @@ Write-Output "usbip-win2 $($usbip.Version) installer signature Valid, SHA-256 $(
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     foreach ($exe in $binaries) { Copy-Item -LiteralPath (Join-Path $BinaryDirectory $exe) -Destination $stage }
+    & (Join-Path $PSScriptRoot 'tests/release_binaries_test.ps1') -BinaryDirectory $stage -RadioDirectory $stage
     foreach ($file in $rootFiles) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $stage }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config\sensor-axes.txt') -Destination $stage
     foreach ($file in $nestedFiles) {
@@ -148,12 +149,14 @@ try {
 }
 
 $manifestCandidates = @()
-if (Test-Path -LiteralPath (Join-Path $build 'PodMotion-Setup-x64.exe') -PathType Leaf) {
+if ($BuildInstaller) {
+    if (!(Test-Path -LiteralPath (Join-Path $build 'PodMotion-Setup-x64.exe') -PathType Leaf)) {
+        throw 'Inno Setup did not produce the requested installer.'
+    }
     $manifestCandidates += 'PodMotion-Setup-x64.exe'
 }
-if (Test-Path -LiteralPath $archive -PathType Leaf) {
-    $manifestCandidates += 'PodMotion-win64.zip'
-}
+if (!(Test-Path -LiteralPath $archive -PathType Leaf)) { throw 'Missing release ZIP.' }
+$manifestCandidates += 'PodMotion-win64.zip'
 if ($manifestCandidates.Count -gt 0) {
     $manifestLines = foreach ($assetName in $manifestCandidates) {
         $assetPath = Join-Path $build $assetName

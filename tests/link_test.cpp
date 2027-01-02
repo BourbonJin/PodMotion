@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <thread>
 
@@ -67,9 +68,68 @@ void check(bool pass, const char* message) {
         std::exit(1);
     }
 }
+
+radio::Buffer next_packet(radio::Link& link) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (auto packet = link.next_to_controller()) return std::move(*packet);
+        std::this_thread::yield();
+    }
+    check(false, "controller timed out waiting for the next packet");
+    return {};
+}
+
+constexpr std::array<std::uint8_t, 7> completed{0x13, 5, 1, 0x27, 0, 1, 0};
+
+void open_small_channel(radio::Link& link) {
+    link.controller_event(std::array<std::uint8_t, 13>{0x0e, 11, 1, 5, 0x10, 0, 27, 0, 0, 3, 0, 0, 0});
+    link.controller_event(std::array<std::uint8_t, 13>{3, 11, 0, 0x27, 0, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 1, 1});
+    std::jthread opener([&](std::stop_token stop) {
+        check(link.open(kAddress, stop) == Result::ready, "one-credit handshake");
+    });
+    const auto connect = next_packet(link);
+    const auto cid = radio::little16(connect, 14);
+    const auto reply = [&](std::uint8_t code, std::uint8_t id, radio::Buffer body) {
+        check(!link.controller_acl(radio::fragment(kHandle, radio::signal(code, id, body), 27).front()),
+              "private handshake stays hidden");
+    };
+    radio::Buffer params;
+    for (const auto value : {kPeerCid, cid, std::uint16_t(0), std::uint16_t(0)}) radio::add_le16(params, value);
+    link.controller_event(completed);
+    reply(3, connect[9], params);
+    const auto config = next_packet(link);
+    link.controller_event(completed);
+    params.clear();
+    radio::add_le16(params, cid);
+    params.insert(params.end(), {0, 0, 0, 0});
+    reply(5, config[9], params);
+    params.resize(4);
+    reply(4, 17, params);
+    check(next_packet(link)[8] == 5, "configuration response");
+    link.controller_event(completed);
+}
 }  // namespace
 
 int main() {
+    {
+        // Model the WinUSB worker's thread-local event handle. The requester
+        // runs the callback, but must signal the handle from the worker.
+        thread_local int cancelled = 0;
+        cancelled = 9;
+        std::promise<void> armed, release;
+        int signalled = 0;
+        std::jthread worker([&](std::stop_token stop) {
+            cancelled = 7;
+            const std::stop_callback on_stop(stop, [event = cancelled, &signalled] { signalled = event; });
+            armed.set_value();
+            release.get_future().wait();
+        });
+        armed.get_future().wait();
+        check(worker.request_stop() && signalled == 7 && cancelled == 9,
+              "cross-thread stop signals the worker's event, not the requester's TLS");
+        release.set_value();
+        worker.join();
+    }
     {
         const auto added = adapter::with_interface_guid({}, adapter::podmotion_winusb_interface_guid);
         const auto parsed = adapter::parse_multi_sz(added);
@@ -128,6 +188,91 @@ int main() {
         std::jthread stopped([&](std::stop_token stop) { link.wait_change(link.revision(), stop); });
         stopped.request_stop();
         stopped.join();
+    }
+
+    {
+        radio::Link link;
+        open_small_channel(link);
+        std::mutex writer;
+        const radio::Buffer payload(60, 0x5a);
+        const auto parts = radio::fragment(kHandle, radio::l2cap(kPeerCid, payload), 27);
+        const auto host = radio::fragment(kHandle, radio::l2cap(0x41, aap::hello), 27).front();
+        for (int round = 0; round < 64; ++round) {
+            check(link.transmit(payload) && next_packet(link) == parts[0], "start three-part AAP PDU");
+            std::promise<void> entered;
+            std::atomic_bool submitted{false};
+            std::jthread windows([&](std::stop_token stop) {
+                std::unique_lock lock(writer);
+                entered.set_value();
+                submitted = link.acquire_windows_acl(host, lock, stop);
+            });
+            entered.get_future().wait();
+            { // The host writer must release the physical mutex to let the injector run.
+                const std::lock_guard lock(writer);
+                check(!submitted && !link.next_to_controller(), "blocked host cannot steal a credit");
+                if (round % 2) windows.request_stop();
+                for (std::size_t i = 1; i < parts.size(); ++i) {
+                    check(!link.controller_event(completed) && next_packet(link) == parts[i] && !submitted,
+                          "only the matching continuation is physically submitted");
+                }
+            }
+            windows.join();
+            check(submitted == (round % 2 == 0), "deferred Windows URB resumes or cancels exactly once");
+            check(!link.controller_event(completed), "last private completion stays hidden");
+            if (submitted) check(link.controller_event(completed).has_value(), "Windows completion stays visible");
+        }
+        check(link.transmit(payload) && next_packet(link) == parts[0], "start one last private PDU before Reset");
+        std::promise<void> entered;
+        bool submitted = false;
+        std::jthread windows([&](std::stop_token stop) {
+            std::unique_lock lock(writer);
+            entered.set_value();
+            submitted = link.acquire_windows_acl(host, lock, stop);
+        });
+        entered.get_future().wait();
+        {
+            const std::lock_guard lock(writer);
+            link.windows_command(std::array<std::uint8_t, 3>{3, 0x0c, 0});
+        }
+        windows.join();
+        check(!submitted && !link.active() && !link.next_to_controller(),
+              "a controller Reset invalidates both the deferred URB and the private continuation");
+    }
+
+    {
+        radio::Link link;
+        open_small_channel(link);
+        const auto deadline = std::chrono::steady_clock::now() + 50ms;
+        link.close(deadline);
+        link.close(); // Must not extend the deadline.
+        const auto disconnect = next_packet(link);
+        check(disconnect[8] == 6 && link.active() && !link.ready(), "await Disconnect Response");
+        link.wait_change(link.revision(), {});
+        const auto now = std::chrono::steady_clock::now();
+        check(now >= deadline && now < deadline + 1s && link.control_fault() &&
+              link.open(kAddress, {}) == Result::io_error, "silent close wakes injector and exposes an I/O fault");
+        check(!link.controller_event(completed), "timeout cannot refund an outstanding private credit");
+        link.reset();
+        open_small_channel(link);
+        check(link.ready(), "new relay generation can open after timeout");
+    }
+    {
+        radio::Link link;
+        link.controller_event(buffers);
+        link.controller_event(connected);
+        auto opener = std::async(std::launch::async, [&] { return link.open(kAddress, {}); });
+        const auto request = next_packet(link);
+        const auto cid = radio::little16(request, 14);
+        radio::Buffer reply;
+        for (const auto v : {kPeerCid, cid, std::uint16_t(0), std::uint16_t(0)}) radio::add_le16(reply, v);
+        link.controller_acl(radio::fragment(kHandle, radio::signal(3, request[9], reply), 256).front());
+        radio::Buffer params;
+        radio::add_le16(params, cid);
+        radio::add_le16(params, 0);
+        const auto config = radio::fragment(kHandle, radio::signal(4, 13, params), 256).front();
+        for (int i = 0; i < 48; ++i) link.controller_acl(config);
+        check(opener.wait_for(1s) == std::future_status::ready && opener.get() == Result::io_error,
+              "control queue overflow wakes an in-progress open without waiting six seconds");
     }
 
     // Multi-threaded handshake, fragmented reassembly, listener callback, and Windows ACL interleaving stress check.
@@ -226,11 +371,10 @@ int main() {
             check(received == 4, "received all fragmented inbound frames across threads");
             link.close();
             const auto close_deadline = std::chrono::steady_clock::now() + 2s;
-            while (link.ready() && std::chrono::steady_clock::now() < close_deadline) {
+            while (link.active() && std::chrono::steady_clock::now() < close_deadline) {
                 std::this_thread::sleep_for(1ms);
             }
-            check(!link.ready(), "Link transitions out of ready after close");
-            std::this_thread::sleep_for(5ms);
+            check(!link.active() && !link.control_fault(), "Disconnect Response releases the channel");
         }
 
         done.store(true, std::memory_order_relaxed);

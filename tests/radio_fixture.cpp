@@ -36,7 +36,7 @@ public:
         const radio::AapPipe pipe(link_);
         std::cout << "Simulated AirPods AABBCCDDEEFF ready (service " << unsigned(target_service_) << ")\n" << std::flush;
         if (ready) SetEvent(ready);
-        const auto limit = std::chrono::steady_clock::now() + 20s;
+        const auto limit = std::chrono::steady_clock::now() + 24s;
         auto next = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() < limit) {
             const auto was_streaming = streaming_;
@@ -237,7 +237,7 @@ void check_telemetry(std::initializer_list<std::uint8_t> expected_services, bool
         double previous_roll = 0;
         bool gap_observed = false;
         const auto run_bridge = [&](bool reopen_silent_channel) {
-            tracker::bridge(0xaabbccddeeffULL, axes, 16, stop.get(), [&](const tracker::Update& update) {
+            tracker::bridge(0xaabbccddeeffULL, axes, 20, stop.get(), [&](const tracker::Update& update) {
                 if (observed_services.empty() || observed_services.back() != update.service)
                     observed_services.push_back(update.service);
             }, &controls, {}, [&](const std::array<double, 6>& pose) {
@@ -267,7 +267,7 @@ void check_telemetry(std::initializer_list<std::uint8_t> expected_services, bool
         } catch (const tracker::Cancelled&) {}
     });
     try {
-        check_formats(binary, json, service, 14s);
+        check_formats(binary, json, service, 16s);
         controls.apply_udp({telemetry::OutputMode::dual_stream, new_binary.port(), new_json.port()});
         check_formats(new_binary, new_json, service, 1s);
         binary.check_inactive();
@@ -290,12 +290,29 @@ void check_telemetry(std::initializer_list<std::uint8_t> expected_services, bool
         throw std::runtime_error("Unexpected SensorDataWX service probe order");
 }
 
+void check_unread_status(const std::wstring& name) {
+    radio::Link link;
+    const radio::AapPipe server(link);
+    const HANDLE client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                      OPEN_EXISTING, 0, nullptr);
+    if (client == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open fixture pipe");
+    const std::array<std::uint8_t, 10> invalid_address{'A', 'P'};
+    DWORD bytes = 0;
+    // Keep the peer open without consuming the error. The instance must
+    // accept another connection without waiting for this peer to close.
+    const bool released = WriteFile(client, invalid_address.data(), invalid_address.size(), &bytes, nullptr) &&
+                          bytes == invalid_address.size() && WaitNamedPipeW(name.c_str(), 1500);
+    CloseHandle(client);
+    if (!released) throw std::runtime_error("Unread status blocked the next AAP client");
+}
+
 void check_telemetry_fixture() {
     const auto pipe_name = L"\\\\.\\pipe\\PodMotion.Test.Telemetry." + std::to_wstring(GetCurrentProcessId());
     if (!SetEnvironmentVariableW(L"PODMOTION_PIPE_NAME", pipe_name.c_str()) ||
         !SetEnvironmentVariableW(L"PODMOTION_ALLOW_USER_RELAY", L"1"))
         throw std::runtime_error("Could not set up the isolated fixture pipe");
     const Winsock winsock;
+    check_unread_status(pipe_name);
     check_telemetry({16});
     check_telemetry({16, 15});
     check_telemetry({16, 15, 14});

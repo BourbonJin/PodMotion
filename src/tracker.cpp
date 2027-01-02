@@ -38,9 +38,13 @@ std::uint32_t sanitize_interval_us(std::uint32_t interval_us) noexcept {
 }
 
 bool allow_user_relay() {
+#if defined(PODMOTION_TEST_RELAY) && PODMOTION_TEST_RELAY
     wchar_t value[8]{};
     const DWORD length = GetEnvironmentVariableW(L"PODMOTION_ALLOW_USER_RELAY", value, static_cast<DWORD>(std::size(value)));
     return length == 1 && value[0] == L'1';
+#else
+    return false;
+#endif
 }
 
 void verify_pipe_owner(HANDLE pipe) {
@@ -130,6 +134,13 @@ public:
             WSACleanup();
             system_error("Cannot create the UDP telemetry socket", error);
         }
+        u_long nonblocking = 1;
+        if (ioctlsocket(socket_, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+            const int error = WSAGetLastError();
+            closesocket(socket_);
+            WSACleanup();
+            system_error("Cannot make UDP telemetry nonblocking", error);
+        }
         loopback_ = htonl(INADDR_LOOPBACK);
     }
     ~UdpOutput() { closesocket(socket_); WSACleanup(); }
@@ -150,6 +161,8 @@ public:
             if (n > 0) {
                 const int err = send_datagram(cfg.json_port, json_buf.data(), static_cast<int>(n));
                 if (err != 0 && error == 0) error = err;
+            } else if (!error) {
+                error = WSAEMSGSIZE;
             }
         }
         return error;
@@ -203,11 +216,12 @@ std::vector<Device> devices() {
 }
 
 Stream::Stream(std::uint64_t address, std::uint8_t service, HANDLE stop, std::uint32_t interval_us)
-    : stop_(stop), service_(service), interval_us_(sanitize_interval_us(interval_us)) {
+    : stop_(stop), control_(service) {
+    rate_.request(sanitize_interval_us(interval_us));
+    const auto pipe_name = active_radio_pipe();
     io_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!io_event_) system_error("Creating an AAP completion event failed", GetLastError());
 
-    const auto pipe_name = active_radio_pipe();
     channel_ = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     if (channel_ == INVALID_HANDLE_VALUE) {
@@ -227,7 +241,7 @@ Stream::Stream(std::uint64_t address, std::uint8_t service, HANDLE stop, std::ui
         wait_or_cancel(stop_, 150);
         send_packet(aap::notifications, stop_);
         wait_or_cancel(stop_, 150);
-        send_packet(motion::service_request(service_, interval_us_, sequence_), stop_);
+        nudge_service();
     } catch (...) {
         CloseHandle(channel_);
         CloseHandle(io_event_);
@@ -237,52 +251,31 @@ Stream::Stream(std::uint64_t address, std::uint8_t service, HANDLE stop, std::ui
 
 Stream::~Stream() {
     try {
-        if (remotehid_target_) {
-            send_packet(motion::remotehid_set_report(remotehid_target_->device_id,
-                                                     remotehid_target_->side_flag, 0, ++remotehid_gen_), nullptr);
-        } else {
-            send_packet(motion::service_request(service_, 0, ++sequence_), nullptr);
-        }
+        send_packet(control_.request(0), nullptr);
     } catch (const std::exception&) { /* Closing the endpoint also releases the AAP channel. */ }
     CloseHandle(channel_);
     CloseHandle(io_event_);
 }
 
-void Stream::select_service(std::uint8_t next_service) {
-    if (next_service == service_) return;
-    send_packet(motion::service_request(service_, 0, ++sequence_), stop_);
-    service_ = next_service;
-    send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
+void Stream::select_source(motion::SensorSource source) {
+    if (control_.target() == source) return;
+    control_.select(source, sampling().requested_interval_us, [&](motion::Bytes bytes) { send_packet(bytes, stop_); });
+    rate_.sent(Clock::now());
 }
 
 void Stream::set_interval(std::uint32_t next_interval_us) {
     const auto clamped = sanitize_interval_us(next_interval_us);
-    if (clamped == interval_us_) return;
-    interval_us_ = clamped;
-    if (remotehid_target_) {
-        send_packet(motion::remotehid_set_report(remotehid_target_->device_id,
-                                                 remotehid_target_->side_flag, interval_us_, ++remotehid_gen_), stop_);
-    } else {
-        send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
-    }
+    rate_.request(clamped);
+    if (clamped != interval_us()) nudge_service();
 }
 
-void Stream::nudge_service() {
-    if (remotehid_target_) {
-        send_packet(motion::remotehid_set_report(remotehid_target_->device_id,
-                                                 remotehid_target_->side_flag, interval_us_, ++remotehid_gen_), stop_);
-    } else {
-        send_packet(motion::service_request(service_, interval_us_, ++sequence_), stop_);
-    }
+void Stream::nudge_service(bool retry) {
+    send_packet(control_.request(sampling().requested_interval_us), stop_);
+    rate_.sent(Clock::now(), retry);
 }
 
 void Stream::request_remotehid_devices() {
-    send_packet(motion::remotehid_host_connect(++remotehid_gen_, 0), stop_);
-}
-
-void Stream::enable_remotehid(motion::RemoteHidTarget target) {
-    remotehid_target_ = target;
-    send_packet(motion::remotehid_set_report(target.device_id, target.side_flag, interval_us_, ++remotehid_gen_), stop_);
+    send_packet(control_.discover(), stop_);
 }
 
 void Stream::send_packet(motion::Bytes bytes, HANDLE cancel) {
@@ -323,6 +316,7 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
     probe = motion::ServiceProbe(preferred_service, now);
     const auto until = seconds ? now + std::chrono::seconds(seconds) : Clock::time_point::max();
     head_pose::EquatorStabilizer equator_stabilizer;
+    std::optional<std::uint32_t> previous_ts1;
     head_pose::PoseContinuity continuity;
     head_pose::NeutralHold neutral_hold;
     std::optional<head_pose::Reference> center;
@@ -342,17 +336,26 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
     std::size_t consecutive_udp_errors = 0;
     bool was_holding_center = false;
     Update update{State::centering};
+    update.sampling = stream.sampling();
     update.service = probe.current();
     report(update);
 
     std::array<std::uint8_t, 8192> buffer{};
     while (Clock::now() < until) {
         if (controls) {
+            const auto sent_interval = stream.interval_us();
             stream.set_interval(controls->sample_interval_us.load(std::memory_order_relaxed));
+            if (stream.interval_us() != sent_interval) {
+                previous_ts1.reset();
+                rate_history.assign(1, {Clock::now(), sensor_frames});
+            }
         }
+        // Apply the newest UI target before considering a retry from the last batch.
+        if (stream.retry_due()) stream.nudge_service(true);
+        update.sampling = stream.sampling();
         const auto packet = stream.receive(buffer, 200);
         if (airpods::update_battery(packet, update.battery)) report(update);
-        if (const auto rh = motion::find_remotehid_devmotion6(packet); rh && !stream.remotehid_active()) {
+        if (const auto rh = motion::find_remotehid_devmotion6(packet); rh && !probe.locked() && !stream.remotehid_active()) {
             stream.enable_remotehid(*rh);
             service_attempt_at = Clock::now();
             nudged_service = false;
@@ -375,16 +378,48 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
         double batch_max_gyro_deg_s = 0.0;
         bool batch_has_gyro = false;
         for (const auto& imu : motion::decode_imu_frames(packet)) {
-            if (!probe.accept_frame(static_cast<std::uint8_t>(imu.rotation.service))) continue;
+            const bool locked = probe.locked();
+            const auto previous_source = probe.source();
+            if (!probe.accept_frame(static_cast<std::uint8_t>(imu.rotation.service), batch_now, imu.hid)) continue;
+            const bool migrated = locked && previous_source != probe.source();
+            if (!locked || migrated) stream.select_source(probe.source());
             update.service = probe.current();
+            stream.observe_rate(imu.ts1, batch_now);
+            update.sampling = stream.sampling();
+            if (migrated) continuity = {};
             if (!continuity.accept(imu.rotation, batch_now)) continue;
+            if (migrated || continuity.reference_changed()) {
+                // Drop the old reference before any sample callback or translation
+                // update can interpret a new bud in the previous bud's coordinates.
+                center.reset();
+                preview_center.reset();
+                neutral_hold.reset();
+                translation_6dof.reset();
+                yaw_drift.reset_all();
+                equator_stabilizer.reset();
+                previous_ts1.reset();
+                was_holding_center = false;
+                batch_max_gyro_deg_s = 0;
+                rate_history.clear();
+                update.pose = {};
+                update.yaw_drift_rate = update.rate = 0;
+                update.state = State::centering;
+                report(update);
+            }
             ++sensor_frames;
             const double gx = imu.f26[0] * inertial_6dof::Estimator::gyro_scale_deg_s;
             const double gy = imu.f26[1] * inertial_6dof::Estimator::gyro_scale_deg_s;
             const double gz = imu.f26[2] * inertial_6dof::Estimator::gyro_scale_deg_s;
             const double frame_gyro_deg_s = std::sqrt(gx * gx + gy * gy + gz * gz);
             auto stabilized_imu = imu;
-            stabilized_imu.rotation = equator_stabilizer.apply(imu.rotation, frame_gyro_deg_s);
+            // Unsigned subtraction handles the 32-bit sensor counter wrapping.
+            const std::uint32_t ticks = imu.ts1 - previous_ts1.value_or(imu.ts1);
+            previous_ts1 = imu.ts1;
+            const auto fallback_us = update.sampling.observed_interval_us ?
+                update.sampling.observed_interval_us : stream.interval_us();
+            const double dt_s = ticks >= 2'000 && ticks <= 1'000'000
+                ? ticks / inertial_6dof::Estimator::ts1_ticks_per_sec : fallback_us * 1e-6;
+            stabilized_imu.rotation = equator_stabilizer.apply(imu.rotation, frame_gyro_deg_s, dt_s);
             const auto& candidate = stabilized_imu.rotation;
             batch_max_gyro_deg_s = std::max(batch_max_gyro_deg_s, frame_gyro_deg_s);
             batch_has_gyro = true;
@@ -395,7 +430,7 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
                 neutral_hold.reset();
                 translation_6dof.reset();
             } else if (translation_mode != inertial_6dof::Mode::off && center) {
-                const double fallback_dt = std::max(0.005, stream.interval_us() * 1e-6);
+                const double fallback_dt = std::max(0.005, fallback_us * 1e-6);
                 const auto ot_rot = head_pose::opentrack(*center, candidate);
                 translation_6dof.update(translation_mode, *center, stabilized_imu, ot_rot[4], fallback_dt);
             }
@@ -530,6 +565,7 @@ std::size_t bridge(std::uint64_t address, const head_pose::Axes& axes, int secon
                 throw PoseUnavailable(PoseUnavailable::Reason::reopen_channel, saw_battery);
             if (action == motion::ServiceProbe::FallbackAction::switch_service) {
                 stream.select_service(probe.current());
+                update.sampling = stream.sampling();
                 update.service = probe.current();
                 previous_at = now;
                 service_attempt_at = now;

@@ -30,18 +30,11 @@ struct ImuFrame {
     int f32[3]{};
     int user_accel[3]{};
     int gravity[3]{};
+    RemoteHidTarget hid{};
 };
 
 inline constexpr std::uint8_t sensor_header[] = {4, 0, 4, 0, 0x17, 0, 0, 0, 0x10, 0};
 inline constexpr std::uint8_t remotehid_header[] = {4, 0, 4, 0, 0x17, 0, 0, 8, 0, 0};
-inline constexpr std::uint8_t remotehid_default_device = 7;
-
-struct RemoteHidTarget {
-    std::uint8_t device_id = remotehid_default_device;
-    std::uint8_t side_flag = 0;  // 0 or 2 (2 * (side & 1))
-    constexpr bool operator==(const RemoteHidTarget&) const = default;
-};
-
 // Apple RemoteHID (HID over AACP, RTBuddy channel 0x00000800) used by H1 AirPods (AirPods 3, Pro 1, Max).
 inline std::vector<std::uint8_t> remotehid_host_connect(std::uint8_t generation, std::uint8_t side_flag = 0) {
     std::vector<std::uint8_t> packet(std::begin(remotehid_header), std::end(remotehid_header));
@@ -85,6 +78,34 @@ inline std::vector<std::uint8_t> service_request(std::uint8_t service, std::uint
         packet.push_back(static_cast<std::uint8_t>(interval >> shift));
     return packet;
 }
+
+// One control destination for subscription, interval changes, retries and stop.
+// The target changes only after both writes have completed successfully.
+class SensorControl {
+public:
+    explicit SensorControl(std::uint8_t service) : target_{service} {}
+    SensorSource target() const { return target_; }
+    auto discover() { return remotehid_host_connect(++generation_); }
+    auto request(std::uint32_t interval) { return command(target_, interval); }
+
+    template <typename Send>
+    void select(SensorSource next, std::uint32_t interval, Send send) {
+        if (next == target_) return;
+        send(request(0));
+        send(command(next, interval));
+        target_ = next;
+    }
+
+private:
+    std::vector<std::uint8_t> command(SensorSource source, std::uint32_t interval) {
+        if (source.service == remotehid_service_marker)
+            return remotehid_set_report(source.hid.device_id, source.hid.side_flag, interval, ++generation_);
+        return service_request(source.service, interval, ++sequence_);
+    }
+
+    SensorSource target_;
+    std::uint8_t sequence_ = 0, generation_ = 0;
+};
 
 struct Field {
     std::uint64_t number;
@@ -278,11 +299,12 @@ inline std::vector<ImuFrame> decode_remotehid_imu_frames(Bytes data,
         const Bytes sub = body.subspan(pos, sub_len);
         pos += sub_len;
 
-        if (kind != 2 || is_resp || has_status) continue;
+        if (kind != 2 || !dev_id || is_resp || has_status) continue;
         if (expected_device && dev_id != *expected_device) continue;
         const std::size_t data_offset = has_ts ? 13u : 5u;
         if (sub.size() < data_offset + 58u || sub[4] != 0x00) continue;
-        if (const auto sample = decode_imu_frame_block(remotehid_service_marker, sub.subspan(data_offset), true)) {
+        if (auto sample = decode_imu_frame_block(remotehid_service_marker, sub.subspan(data_offset), true)) {
+            sample->hid = {dev_id, static_cast<std::uint8_t>(body[3] & 2u)};
             samples.push_back(*sample);
         }
     }

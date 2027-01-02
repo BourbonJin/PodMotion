@@ -1,0 +1,3 @@
+#define FILE_DESCRIPTION "PodMotion Bluetooth Radio Relay"
+#define ORIGINAL_FILENAME "PodMotionRadio.exe"
+#include "version.rcinc"

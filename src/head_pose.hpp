@@ -72,7 +72,8 @@ public:
     void reset() noexcept { prev_.reset(); }
 
     motion::Rotation apply(const motion::Rotation& raw,
-                           std::optional<double> gyro_mag_deg_s = std::nullopt) noexcept {
+                           std::optional<double> gyro_mag_deg_s = std::nullopt,
+                           double dt_s = 0.02) noexcept {
         if (!prev_) {
             prev_ = raw;
             return raw;
@@ -92,7 +93,8 @@ public:
         const double dx = cont.x - prev_->x;
         const double dy = cont.y - prev_->y;
         const double dz = cont.z - prev_->z;
-        const double v_speed_deg_s = 114.59155902616465 * std::sqrt(dx * dx + dy * dy + dz * dz) * 50.0;
+        dt_s = std::isfinite(dt_s) ? std::clamp(dt_s, 0.004, 0.10) : 0.02;
+        const double v_speed_deg_s = 114.59155902616465 * std::sqrt(dx * dx + dy * dy + dz * dz) / dt_s;
         if (gyro_mag_deg_s.has_value() && !std::isfinite(*gyro_mag_deg_s)) {
             prev_ = cont;
             return raw;
@@ -107,21 +109,24 @@ public:
 
         const double u = std::clamp((std::abs(cont.w) - equator_core) / (equator_band - equator_core), 0.0, 1.0);
         const double proximity = (1.0 - u) * (1.0 - u);
-        const double alpha = max_blend * proximity * gyro_factor;
+        // Convert the full 50 Hz retention factor, including the taper, to elapsed time.
+        const double alpha = std::pow(max_blend * proximity * gyro_factor, dt_s / 0.02);
 
         const double w_smooth = (1.0 - alpha) * cont.w + alpha * prev_->w;
-        const double norm = std::sqrt(cont.x * cont.x + cont.y * cont.y + cont.z * cont.z + w_smooth * w_smooth);
-        if (!std::isfinite(norm) || norm < 0.5) {
+        const double v2 = cont.x * cont.x + cont.y * cont.y + cont.z * cont.z;
+        if (!std::isfinite(v2) || v2 < 0.25 || !std::isfinite(w_smooth) || std::abs(w_smooth) > 1.0) {
             prev_ = cont;
             return raw;
         }
 
+        // Rescale the vector alone so normalization does not change the time constant of w.
+        const double scale = std::sqrt((1.0 - w_smooth * w_smooth) / v2);
         const motion::Rotation stabilized{
             raw.service,
-            cont.x / norm,
-            cont.y / norm,
-            cont.z / norm,
-            w_smooth / norm,
+            cont.x * scale,
+            cont.y * scale,
+            cont.z * scale,
+            w_smooth,
         };
         prev_ = stabilized;
         return stabilized.w >= 0.0
@@ -138,16 +143,20 @@ class PoseContinuity {
 public:
     using Clock = std::chrono::steady_clock;
 
+    bool reference_changed() const { return reference_changed_; }
+
     bool accept(const motion::Rotation& pose, Clock::time_point now) {
+        reference_changed_ = false;
         using namespace std::chrono_literals;
         if (accepted_ && motion::separation_deg(*accepted_, pose) > 45.0) {
             if (!candidate_ || now - candidate_seen_ > 100ms ||
-                motion::separation_deg(*candidate_, pose) > 20.0) {
+                motion::separation_deg(*candidate_, pose) > 3.0) {
                 candidate_ = pose;
                 candidate_at_ = now;
             }
             candidate_seen_ = now;
             if (now - candidate_at_ < 160ms) return false;
+            reference_changed_ = true;
         }
         accepted_ = pose;
         candidate_.reset();
@@ -155,6 +164,7 @@ public:
     }
 
 private:
+    bool reference_changed_ = false;
     std::optional<motion::Rotation> accepted_, candidate_;
     Clock::time_point candidate_at_{}, candidate_seen_{};
 };
@@ -213,9 +223,12 @@ inline std::array<double, 6> opentrack(const Reference& reference, const motion:
     const Vector v{change.x, change.y, change.z};
     const double w = change.w;
     const double x = dot(v, axes.forward), y = dot(v, axes.left), z = dot(v, axes.up);
-    const double yaw = std::atan2(2*(w*z + x*y), 1 - 2*(y*y + z*z));
+    const double sy = 2*(w*z + x*y), cy = 1 - 2*(y*y + z*z);
+    // At a pole only the combined yaw/roll is observable. Assign it to yaw.
+    const bool pole = std::hypot(sy, cy) < 1e-7;
+    const double yaw = pole ? 2*std::atan2(z, w) : std::atan2(sy, cy);
     const double pitch = std::asin(std::clamp(2*(w*y - z*x), -1.0, 1.0));
-    const double roll = std::atan2(2*(w*x + y*z), 1 - 2*(x*x + y*y));
+    const double roll = pole ? 0.0 : std::atan2(2*(w*x + y*z), 1 - 2*(x*x + y*y));
     constexpr double degrees = 180.0 / std::numbers::pi;
     const double pitch_deg = -pitch*degrees;
     double yaw_deg = -yaw*degrees - axes.pitch_yaw.offset(pitch_deg);

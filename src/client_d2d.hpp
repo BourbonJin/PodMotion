@@ -156,9 +156,11 @@ public:
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
                 static_cast<float>(dpi), static_cast<float>(dpi));
             if (FAILED(d2d_->CreateDCRenderTarget(&props, rt_.put()))) return false;
-            rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), brush_.put());
+            if (FAILED(rt_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), brush_.put())) || !brush_) {
+                rt_.reset();
+                return false;
+            }
         }
-        if (!rt_ || !brush_) return false;
         dpi_ = dpi;
         scale_ = static_cast<float>(dpi) / 96.0f;
         rt_->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
@@ -172,12 +174,14 @@ public:
         return true;
     }
 
-    void end() noexcept {
-        if (!rt_) return;
-        if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
+    [[nodiscard]] bool end() noexcept {
+        if (!rt_) return false;
+        const HRESULT result = rt_->EndDraw();
+        if (result == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
             brush_.reset();
             rt_.reset();
         }
+        return SUCCEEDED(result);
     }
 
     void blit_to(HDC dst) const noexcept {

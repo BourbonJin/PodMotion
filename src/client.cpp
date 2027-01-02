@@ -267,8 +267,8 @@ public:
 
     ~App() {
         update_cancel_.cancel();
-        if (update_worker_.joinable()) update_worker_.join();
         if (stop_event_) SetEvent(stop_event_);
+        if (update_worker_.joinable()) update_worker_.join();
         if (worker_.joinable()) worker_.join();
         if (stop_event_) CloseHandle(stop_event_);
         unregister_center_hotkey();
@@ -339,7 +339,7 @@ public:
         const int ph = MulDiv(base_h, static_cast<int>(dpi_), 96);
         if (!d2d_.begin(pw, ph, dpi_, pal_.dark)) return false;
         paint_scene();
-        d2d_.end();
+        if (!d2d_.end()) return false;
         std::error_code ec;
         if (dump_.bmp_path.has_parent_path()) {
             std::filesystem::create_directories(dump_.bmp_path.parent_path(), ec);
@@ -467,10 +467,13 @@ public:
                 GetClientRect(window, &client);
                 const int w = client.right - client.left;
                 const int h = client.bottom - client.top;
-                if (w > 0 && h > 0 && d2d_.begin(w, h, dpi_, pal_.dark)) {
+                // Retry a lost target once without scheduling an endless WM_PAINT loop.
+                for (int attempt = 0; attempt < 2 && d2d_.begin(w, h, dpi_, pal_.dark); ++attempt) {
                     paint_scene();
-                    d2d_.end();
-                    d2d_.blit_to(hdc);
+                    if (d2d_.end()) {
+                        d2d_.blit_to(hdc);
+                        break;
+                    }
                 }
                 EndPaint(window, &ps);
                 return 0;
@@ -1286,7 +1289,7 @@ private:
             last_update_.rate, static_cast<long long>(last_update_.longest_gap.count()),
             reconnects_, last_update_.yaw_drift_rate, settings_.udp,
             static_cast<unsigned>(settings_.sample_rate), last_update_.udp_error,
-            static_cast<std::uint8_t>(settings_.translation_mode),
+            static_cast<std::uint8_t>(settings_.translation_mode), last_update_.sampling,
         }, service_log ? &service_log : nullptr);
     }
 
@@ -1614,7 +1617,7 @@ private:
                                     next_success_save_at = report_now + 2s;
                                 }
                             }
-                            if (update.first_frame && update.service != persisted_service) {
+                            if (update.first_frame && motion::valid_sensor_service(update.service) && update.service != persisted_service) {
                                 preferred_service = update.service;
                                 if (report_now >= next_service_save_at) {
                                     if (client_storage::save_device_service(settings_path_, address, update.service)) {
@@ -1906,7 +1909,8 @@ private:
                 status_title_ = holding_center_ ? s.hold_zero_title
                               : (now < centered_until_ ? s.centered_title : s.tracking_live_title);
                 status_detail_ = holding_center_ ? s.hold_zero_detail
-                               : (last_update_.udp_error != 0 ? s.udp_send_blocked_note : s.tracking_live_detail);
+                               : last_update_.udp_error != 0 ? s.udp_send_blocked_note
+                               : last_update_.sampling.still_50hz ? s.sampling_still_50hz : s.tracking_live_detail;
             }
         } else {
             displayed_angles_.reset();
@@ -2020,7 +2024,9 @@ private:
         }
         HWND target = window_;
         update_worker_ = std::thread([this, target, ver = std::move(current_ver)]() {
-            auto result = update_check::query_latest_release(ver, update_cancel_);
+            update_check::Result result;
+            try { result = update_check::query_latest_release(ver, update_cancel_); }
+            catch (const std::exception&) { result.status = update_check::Status::failed; }
             if (update_cancel_.cancelled()) return;
             {
                 const std::lock_guard lock(update_mutex_);

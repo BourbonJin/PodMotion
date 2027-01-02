@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 
+#include "client_i18n.hpp"
 #include "pitch_calibration.hpp"
 
 namespace calibration {
@@ -157,7 +158,9 @@ private:
         const auto until = now + 12s;
         if (const auto* error = std::get_if<pitch_calibration::Failure>(&result)) {
             const wchar_t* detail = nullptr;
-            if (en) {
+            if (*error == pitch_calibration::Failure::excessive_nod) {
+                detail = client_i18n::excessive_nod(en);
+            } else if (en) {
                 detail = *error == pitch_calibration::Failure::unstable
                     ? L"Could not detect a steady hold in time. Hold still briefly at each step and retry."
                     : *error == pitch_calibration::Failure::inconsistent
